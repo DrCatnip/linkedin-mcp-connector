@@ -1,0 +1,9 @@
+
+.env
+.venv/
+__pycache__/
+.linkedin_token.json
+linkedin_token.json
+daily_publish.log
+posts.json
+.vscode/
