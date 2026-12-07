@@ -1,13 +1,21 @@
 
-import sqlite3
-from pathlib import Path
+from contextlib import contextmanager
 
-DB_PATH = Path(__file__).resolve().parent / "saas_connections.db"
+from config import resolve_database_path
+from sqlite_database import get_connection as open_database_connection
+
+DB_PATH = resolve_database_path()
+
+
+@contextmanager
+def get_connection():
+    with open_database_connection(DB_PATH) as connection:
+        yield connection
 
 
 def initialize_database():
     """Create the LinkedIn connections table if it doesn't exist."""
-    with sqlite3.connect(DB_PATH) as connection:
+    with get_connection() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS linkedin_connections (
                 linkedin_sub TEXT PRIMARY KEY,
@@ -28,7 +36,7 @@ def save_connection(
     expires_in,
 ):
     """Save or update a LinkedIn account connection."""
-    with sqlite3.connect(DB_PATH) as connection:
+    with get_connection() as connection:
         connection.execute("""
             INSERT INTO linkedin_connections (
                 linkedin_sub,
