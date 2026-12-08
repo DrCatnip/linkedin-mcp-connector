@@ -148,6 +148,96 @@ columns, so old confirmation IDs can no longer protect those attempts from
 replay. Stop the application before a downgrade and resolve outstanding
 attempts before accepting further publishing requests.
 
+## One-time scheduled publishing
+
+Revision `0004_scheduled_publishing` extends `linkedin_posts` with the original
+scheduled time, next eligible attempt time, attempt count, update time,
+timezone, original confirmation fingerprint, claim ID, and claim expiry.
+Scheduling and lease times are UTC Unix seconds. The existing publication
+timestamp is still stored as a UTC SQLite timestamp. The migration adds
+indexes for due work, expiring claims, and per-user schedules. Existing
+publishing history, deduplication, and ownership triggers are preserved.
+
+To try this on a disposable SQLite database in PowerShell, use a new path
+and keep `DATABASE_PATH` and `MIGRATION_DATABASE_PATH` pointed at the same file.
+Run these commands from the repository after installing `requirements.txt`.
+
+```powershell
+$scheduleDemoDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ("linkedin-schedule-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $scheduleDemoDirectory | Out-Null
+$env:DATABASE_PATH = Join-Path $scheduleDemoDirectory "demo.sqlite3"
+$env:MIGRATION_DATABASE_PATH = $env:DATABASE_PATH
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
+
+For a database already at `0003_publish_submissions`, stop the application
+and worker, back up the database, and run the same upgrade against the explicit
+migration target. For unversioned files, use the baseline workflow above.
+Downgrading to `0003_publish_submissions` removes only the scheduling fields
+and indexes when there are no scheduled rows. Alembic refuses the downgrade
+if any scheduled history exists, including completed or cancelled posts.
+
+Start the Flask dashboard and worker as separate processes with the same
+database path and token-encryption key. The dashboard also needs the existing
+Flask and OAuth configuration. In development, start the dashboard with
+`.\.venv\Scripts\python.exe web_app.py`. In a second shell with the same
+database settings, start the worker with one of these commands.
+
+```powershell
+.\.venv\Scripts\python.exe publish_worker.py
+.\.venv\Scripts\python.exe publish_worker.py --poll-interval 10
+.\.venv\Scripts\python.exe publish_worker.py --once
+```
+
+`PUBLISH_WORKER_POLL_SECONDS` defaults to 5 and accepts 1 through 300.
+`--poll-interval` overrides it. `--once` drains due work and exits. If SQLite
+is busy, the polling worker waits and tries again, while one-shot mode exits
+with a nonzero status. A normal shutdown finishes the current job before
+exiting. Starting Flask never starts the worker.
+
+In the dashboard, choose **Schedule a post**, select an account, enter the
+post text and local date and time, and confirm. The timezone defaults to UTC
+and accepts IANA names such as `Asia/Kolkata`. A time skipped by a clock change
+must be replaced. For a repeated time, choose the earlier or later occurrence.
+The upcoming list shows the original time, current status, and retry timing.
+Edit or cancel before the first dispatch authorization. A disconnected account
+may be replaced on an eligible schedule. Final results appear in publishing
+history.
+
+The worker moves a due post from `scheduled` to `claimed` to `publishing`.
+The claim lasts 60 seconds before authorization and can be reclaimed if it
+expires. Dispatch authorization checks the current account, ownership, and
+known token expiry. It commits before the HTTP request. A failed credential
+check produces a reconnect message. An interrupted authorized dispatch becomes
+`uncertain` after the 180-second result window. The worker never reclaims that
+dispatch to send it again, even if a history update failed. Check LinkedIn
+manually before scheduling another post when the result is uncertain.
+
+Only an explicit HTTP 429 rejection retries automatically. Up to three total
+attempts are allowed. The two backoff delays start at 15 and 30 minutes and
+honor a longer valid `Retry-After` up to 24 hours. If LinkedIn requests a
+longer delay, the post is marked failed. Timeouts, unrecognized responses, and
+server errors are uncertain. Known rejections are recorded as failed, with
+reconnect guidance for authorization or permission failures. A failed outcome
+write is retried locally once.
+
+To demonstrate the dashboard-to-worker flow without sending a live post, run
+the automated integration test. It creates and migrates its own temporary file
+and replaces the LinkedIn call with a mock.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest test_scheduling.DashboardSchedulingTests -v
+```
+
+For eventual production use, run the worker under a process supervisor and
+give Flask and its workers access to the same persistent SQLite file and
+encryption key. Monitor failed and uncertain outcomes, queue delay, and SQLite
+contention. SQLite is suitable for a shared local filesystem and short write
+transactions. Multi-host deployment requires a shared database architecture.
+Keep host clocks synchronized and time zone data current. This release handles
+one-time text posts. It does not refresh tokens automatically or expose
+scheduling through MCP.
+
 ## Downgrades
 
 Downgrading the baseline drops `linkedin_posts`, `linkedin_connections`, and

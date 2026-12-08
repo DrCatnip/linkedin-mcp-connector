@@ -1,6 +1,7 @@
 import secrets
 import sqlite3
 from html import escape
+from time import time
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
@@ -44,6 +45,17 @@ from linkedin_client import (
     LinkedInPublishError,
     LinkedInPublishUncertainError,
     publish_text_post_for_member,
+    validate_post_text,
+)
+from scheduling import (
+    ScheduleError,
+    cancel_scheduled_post,
+    create_scheduled_post,
+    edit_scheduled_post,
+    get_scheduled_post,
+    get_upcoming_posts,
+    local_datetime,
+    parse_schedule,
 )
 
 load_dotenv()
@@ -125,6 +137,7 @@ def page(title, content):
                 min-height: 180px;
                 resize: vertical;
             }}
+            input[type="checkbox"] {{ width: auto; }}
             button, .button {{
                 display: inline-block;
                 border: 0;
@@ -473,7 +486,7 @@ def dashboard():
     )
 
     history_html = ""
-    for post in get_posts_for_user(user["id"]):
+    for post in get_posts_for_user(user["id"], include_upcoming=False):
         status = escape(post["status"].replace("_", " "))
         post_text = escape(post["post_text"])
         created_at = escape(str(post["created_at"]))
@@ -486,6 +499,7 @@ def dashboard():
                 <p class="status">{status}</p>
                 <p class="post-text">{post_text}</p>
                 <p class="muted">Attempt #{post["id"]} · {created_at}</p>
+                {schedule_timing(post) if post["scheduled_at"] is not None else ""}
                 {f'<p class="muted">Published: {published_at}</p>' if published_at else ""}
                 {f'<p class="muted">LinkedIn post ID: {post_id}</p>' if post_id else ""}
                 {f'<p class="notice notice-warning">{error_message}</p>' if error_message else ""}
@@ -509,6 +523,12 @@ def dashboard():
         {connection_html}
 
         {composer_html}
+
+        <section aria-labelledby="scheduled-heading">
+            <h2 id="scheduled-heading">Scheduled posts</h2>
+            {f'<a class="button" href="{url_for("new_schedule")}">Schedule a post</a>' if connections else ""}
+            {upcoming_schedule_html(user["id"])}
+        </section>
 
         <section aria-labelledby="history-heading">
             <h2 id="history-heading">Publishing history</h2>
@@ -605,12 +625,15 @@ def publish_post():
         return redirect(url_for("login"))
     user_id = user["id"]
 
-    post_text = request.form.get("text", "").strip()
-    if not post_text:
-        flash("Write a post before publishing.", "error")
-        return redirect(url_for("dashboard"))
-    if len(post_text) > MAX_POST_LENGTH:
-        flash(f"Posts must be {MAX_POST_LENGTH} characters or fewer.", "error")
+    raw_text = request.form.get("text", "")
+    try:
+        post_text = validate_post_text(raw_text)
+    except ValueError:
+        flash(
+            f"Posts must be {MAX_POST_LENGTH} characters or fewer."
+            if raw_text.strip() else "Write a post before publishing.",
+            "error",
+        )
         return redirect(url_for("dashboard"))
     if request.form.get("confirm_publish") != "yes":
         flash("Confirm the publishing prompt before submitting.", "error")
@@ -651,7 +674,11 @@ def publish_post():
 
     post_id = attempt["id"]
     if not created:
-        if attempt["post_text"] != post_text or attempt["submission_connection_id"] != connection_id:
+        if (
+            attempt["scheduled_at"] is not None
+            or attempt["post_text"] != post_text
+            or attempt["submission_connection_id"] != connection_id
+        ):
             flash("This confirmation is already tied to a different post or account. Confirm again.", "error")
             return redirect(url_for("dashboard"))
         status = attempt["status"]
@@ -680,6 +707,204 @@ def publish_post():
 
     status, message, linkedin_post_id = send_immediate_post(linked_account, post_text)
     return finish_publish(post_id, user_id, status, message, linkedin_post_id)
+
+
+def schedule_timing(post):
+    timezone = post["schedule_timezone"]
+    scheduled = local_datetime(post["scheduled_at"], timezone)
+    display_format = "%Y-%m-%d %H:%M %Z (UTC%z)"
+    detail = f"Scheduled for {scheduled.strftime(display_format)} · {timezone}"
+    if post["status"] == "scheduled" and post["attempt_count"]:
+        retry = local_datetime(post["next_attempt_at"], timezone)
+        detail += f" · Next retry {retry.strftime(display_format)}"
+    return f'<p class="muted">{escape(detail)}</p>'
+
+
+def schedule_is_editable(post):
+    return post["status"] in ("scheduled", "claimed") and post["attempt_count"] == 0
+
+
+def upcoming_schedule_html(user_id):
+    cards = []
+    for post in get_upcoming_posts(user_id):
+        status = {
+            "scheduled": "Retry scheduled" if post["attempt_count"] else "Scheduled",
+            "claimed": "Preparing to publish",
+            "publishing": "Publishing outcome pending",
+        }[post["status"]]
+        account = post["account_name"] or "LinkedIn member"
+        if post["connection_id"] is None:
+            account = "LinkedIn account disconnected"
+        controls = ""
+        if schedule_is_editable(post):
+            controls = f"""
+                <a class="button secondary" href="{url_for("edit_schedule", post_id=post["id"])}">Edit</a>
+                <form class="inline" method="POST" action="{url_for("cancel_schedule", post_id=post["id"])}">
+                    {csrf_field()}
+                    <button type="submit" class="danger">Cancel schedule</button>
+                </form>
+            """
+        cards.append(f"""
+            <article class="history-item">
+                <p class="status">{status}</p>
+                <p class="post-text">{escape(post["post_text"])}</p>
+                {schedule_timing(post)}
+                <p class="muted">{escape(account)} · Post #{post["id"]}</p>
+                {controls}
+            </article>
+        """)
+    return "".join(cards) or '<p class="muted">No upcoming posts.</p>'
+
+
+def schedule_form(connections, values, *, editing=False, error=""):
+    title = "Edit scheduled post" if editing else "Schedule a LinkedIn post"
+    confirm = "Confirm these schedule changes" if editing else "Confirm this scheduled publication"
+    button = "Save schedule" if editing else "Schedule post"
+    selected_id = values.get("connection_id", "")
+    options = "".join(
+        f'<option value="{account["id"]}" {"selected" if str(account["id"]) == selected_id else ""}>'
+        f'{escape(account["name"] or "LinkedIn member")}'
+        f'{escape(" · " + account["linkedin_email"]) if account["linkedin_email"] else ""}</option>'
+        for account in connections
+    )
+    if not options:
+        return page(title, f"""
+            <h1>{title}</h1>
+            <p>Connect a LinkedIn account before choosing a schedule.</p>
+            <a class="button secondary" href="{url_for("dashboard")}">Back to dashboard</a>
+        """)
+    submission = "" if editing else (
+        f'<input type="hidden" name="submission_id" value="{escape(values.get("submission_id") or str(uuid4()))}">'
+    )
+    notice = f'<p class="notice notice-error" role="alert">{escape(error)}</p>' if error else ""
+    return page(title, f"""
+        <h1>{title}</h1>
+        {notice}
+        <form method="POST">
+            {csrf_field()}
+            {submission}
+            <label for="schedule-account">Publish from</label>
+            <select id="schedule-account" name="connection_id" required>
+                <option value="">Select a LinkedIn account</option>
+                {options}
+            </select>
+            <label for="schedule-text">Post text</label>
+            <textarea id="schedule-text" name="text" required>{escape(values.get("text", ""))}</textarea>
+            <p class="muted">Up to {MAX_POST_LENGTH} characters</p>
+            <label for="schedule-time">Local publishing time</label>
+            <input type="datetime-local" id="schedule-time" name="local_time"
+                   value="{escape(values.get("local_time", ""))}" required>
+            <label for="schedule-zone">Timezone (IANA name)</label>
+            <input id="schedule-zone" name="timezone" list="schedule-zones"
+                   value="{escape(values.get("timezone", "UTC"))}" required>
+            <datalist id="schedule-zones">
+                <option value="UTC"><option value="Asia/Kolkata"><option value="Asia/Singapore">
+                <option value="Europe/London"><option value="Europe/Paris">
+                <option value="America/New_York"><option value="America/Los_Angeles">
+                <option value="Australia/Sydney">
+            </datalist>
+            <label for="schedule-occurrence">If the local time occurs twice</label>
+            <select id="schedule-occurrence" name="occurrence">
+                <option value="">Choose only for a repeated time</option>
+                <option value="earlier" {"selected" if values.get("occurrence") == "earlier" else ""}>
+                    Earlier occurrence
+                </option>
+                <option value="later" {"selected" if values.get("occurrence") == "later" else ""}>
+                    Later occurrence
+                </option>
+            </select>
+            <label>
+                <input type="checkbox" name="confirm_schedule" value="yes" required>
+                {confirm}
+            </label>
+            <button type="submit">{button}</button>
+            <a class="button secondary" href="{url_for("dashboard")}">Back to dashboard</a>
+        </form>
+    """)
+
+
+def schedule_from_form():
+    if request.form.get("confirm_schedule") != "yes":
+        raise ScheduleError("Confirm the schedule before submitting.")
+    return parse_schedule(
+        request.form.get("connection_id", ""), request.form.get("text", ""),
+        request.form.get("local_time", ""), request.form.get("timezone", ""),
+        request.form.get("occurrence", ""),
+    )
+
+
+@app.route("/schedule", methods=["GET", "POST"])
+def new_schedule():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    connections = get_connections_for_user(user["id"])
+    if request.method == "GET":
+        return schedule_form(connections, {})
+
+    try:
+        _, created = create_scheduled_post(
+            user["id"], request.form.get("submission_id", ""), schedule_from_form(), int(time())
+        )
+    except ScheduleError as error:
+        return schedule_form(connections, request.form, error=str(error)), 400
+    except sqlite3.Error:
+        return schedule_form(connections, request.form, error="The schedule could not be saved. Try again."), 503
+    flash("Post scheduled." if created else "This confirmation was already submitted.", "success")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/schedule/<int:post_id>/edit", methods=["GET", "POST"])
+def edit_schedule(post_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    post = get_scheduled_post(user["id"], post_id) if post_id < 2**63 else None
+    if post is None or not schedule_is_editable(post):
+        flash("This schedule is unavailable for editing.", "warning")
+        return redirect(url_for("dashboard"))
+    connections = get_connections_for_user(user["id"])
+    if request.method == "GET":
+        local_time = local_datetime(post["scheduled_at"], post["schedule_timezone"])
+        values = {
+            "text": post["post_text"], "connection_id": str(post["connection_id"] or ""),
+            "local_time": local_time.strftime("%Y-%m-%dT%H:%M"),
+            "timezone": post["schedule_timezone"],
+        }
+        if local_time.replace(fold=0).utcoffset() != local_time.replace(fold=1).utcoffset():
+            values["occurrence"] = "later" if local_time.fold else "earlier"
+        return schedule_form(connections, values, editing=True)
+
+    try:
+        changed = edit_scheduled_post(user["id"], post_id, schedule_from_form(), int(time()))
+    except ScheduleError as error:
+        return schedule_form(connections, request.form, editing=True, error=str(error)), 400
+    except sqlite3.Error:
+        return schedule_form(
+            connections, request.form, editing=True, error="The schedule could not be updated. Try again."
+        ), 503
+    if changed:
+        flash("Schedule updated.", "success")
+    else:
+        flash("This schedule or LinkedIn account is no longer available for editing.", "warning")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/schedule/<int:post_id>/cancel", methods=["POST"])
+def cancel_schedule(post_id):
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    try:
+        cancelled = post_id < 2**63 and cancel_scheduled_post(user["id"], post_id, int(time()))
+    except sqlite3.Error:
+        flash("The schedule could not be cancelled. Check its status before trying again.", "error")
+    else:
+        if cancelled:
+            flash("Schedule cancelled.", "success")
+        else:
+            flash("This schedule is unavailable for cancellation.", "warning")
+    return redirect(url_for("dashboard"))
 
 
 @app.route("/connect/linkedin")

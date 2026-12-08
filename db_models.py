@@ -79,6 +79,12 @@ class LinkedInPost(Base):
     __tablename__ = "linkedin_posts"
     __table_args__ = (
         Index("uq_linkedin_posts_user_submission", "user_id", "submission_id", unique=True),
+        Index("ix_linkedin_posts_due", "status", "next_attempt_at", "id",
+              sqlite_where=text("scheduled_at IS NOT NULL")),
+        Index("ix_linkedin_posts_schedule_lease", "status", "claim_expires_at",
+              sqlite_where=text("scheduled_at IS NOT NULL")),
+        Index("ix_linkedin_posts_user_schedule", "user_id", "status", "scheduled_at", "id",
+              sqlite_where=text("scheduled_at IS NOT NULL")),
         {"sqlite_autoincrement": True},
     )
 
@@ -109,6 +115,14 @@ class LinkedInPost(Base):
         server_default=text("CURRENT_TIMESTAMP"),
     )
     published_at: Mapped[datetime | None] = mapped_column(TIMESTAMP)
+    scheduled_at: Mapped[int | None] = mapped_column(Integer)
+    next_attempt_at: Mapped[int | None] = mapped_column(Integer)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    updated_at: Mapped[int | None] = mapped_column(Integer)
+    schedule_timezone: Mapped[str | None] = mapped_column(Text)
+    schedule_request_hash: Mapped[str | None] = mapped_column(Text)
+    claim_id: Mapped[str | None] = mapped_column(Text)
+    claim_expires_at: Mapped[int | None] = mapped_column(Integer)
 
     user: Mapped[User] = relationship(back_populates="posts")
     connection: Mapped[LinkedInConnection | None] = relationship(

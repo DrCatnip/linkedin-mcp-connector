@@ -14,9 +14,10 @@ MAX_POST_LENGTH = 3000
 
 
 class LinkedInPublishError(RuntimeError):
-    def __init__(self, status_code: int):
+    def __init__(self, status_code: int, *, retry_after: str | None = None):
         super().__init__(f"LinkedIn publishing failed with HTTP {status_code}.")
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class LinkedInPublishUncertainError(RuntimeError):
@@ -31,12 +32,7 @@ class LinkedInPublishUncertainError(RuntimeError):
         self.status_code = status_code
 
 
-def publish_text_post_for_member(
-    text: str,
-    access_token: str,
-    member_id: str,
-) -> str | None:
-    """Publish a text post using an explicitly selected LinkedIn member."""
+def validate_post_text(text: str) -> str:
     post_text = text.strip() if text else ""
     if not post_text:
         raise ValueError("Post text cannot be empty.")
@@ -44,6 +40,12 @@ def publish_text_post_for_member(
         raise ValueError(
             f"Post text cannot exceed {MAX_POST_LENGTH} characters."
         )
+    return post_text
+
+
+def publish_text_post_for_member(text: str, access_token: str, member_id: str) -> str | None:
+    """Publish a text post using an explicitly selected LinkedIn member."""
+    post_text = validate_post_text(text)
     if not access_token:
         raise ValueError("LinkedIn access token is missing.")
     if not member_id:
@@ -84,7 +86,8 @@ def publish_text_post_for_member(
         return response.headers.get("x-restli-id")
     if response.status_code < 400 or response.status_code == 408 or response.status_code >= 500:
         raise LinkedInPublishUncertainError(response.status_code)
-    raise LinkedInPublishError(response.status_code)
+    retry_after = response.headers.get("Retry-After") if response.status_code == 429 else None
+    raise LinkedInPublishError(response.status_code, retry_after=retry_after)
 
 
 def publish_text_post(text: str) -> str:

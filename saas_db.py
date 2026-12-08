@@ -225,7 +225,7 @@ def get_or_create_post_submission(user_id, connection_id, post_text, submission_
         )
         attempt = connection.execute(
             """
-            SELECT id, post_text, status, submission_connection_id
+            SELECT id, post_text, status, submission_connection_id, scheduled_at
             FROM linkedin_posts
             WHERE user_id = ? AND submission_id = ?
             """,
@@ -296,7 +296,7 @@ def update_post_attempt(
         return cursor.rowcount == 1
 
 
-def get_posts_for_user(user_id, limit=50):
+def get_posts_for_user(user_id, limit=50, *, include_upcoming=True):
     with get_connection() as connection:
         return connection.execute(
             """
@@ -308,13 +308,18 @@ def get_posts_for_user(user_id, limit=50):
                 linkedin_post_id,
                 error_message,
                 created_at,
-                published_at
+                published_at,
+                scheduled_at,
+                schedule_timezone,
+                next_attempt_at,
+                attempt_count
             FROM linkedin_posts
             WHERE user_id = ?
+              AND (? OR scheduled_at IS NULL OR status NOT IN ('scheduled', 'claimed', 'publishing'))
             ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,
-            (user_id, limit),
+            (user_id, include_upcoming, limit),
         ).fetchall()
 
 

@@ -8,3 +8,4 @@ mcp==2.3.0
 SQLAlchemy==2.1.10
 python-dotenv==1.2.4
 requests==2.34.2
+tzdata==2026.6

@@ -179,6 +179,18 @@ CONFIGURATIONS = {
 }
 
 
+def load_worker_poll_seconds(value: str | None = None) -> int:
+    if value is None:
+        value = os.getenv("PUBLISH_WORKER_POLL_SECONDS", "5")
+    try:
+        seconds = int(value)
+        if 1 <= seconds <= 300:
+            return seconds
+    except ValueError:
+        pass
+    raise ConfigurationError("Worker polling interval must be an integer from 1 to 300 seconds.")
+
+
 def load_config(environ: Mapping[str, str] | None = None) -> dict:
     """Load validated Flask settings for the selected APP_ENV."""
     values = os.environ if environ is None else environ

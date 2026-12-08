@@ -23,7 +23,7 @@ from verify_migration_schema import inspect_migration_target
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
 ALEMBIC_CONFIG = PROJECT_DIRECTORY / "alembic.ini"
 BASELINE_REVISION = "0001_baseline"
-HEAD_REVISION = "0003_publish_submissions"
+HEAD_REVISION = "0004_scheduled_publishing"
 
 
 class MigrationTests(unittest.TestCase):
@@ -118,6 +118,14 @@ class MigrationTests(unittest.TestCase):
                     ("published_at", "TIMESTAMP", True),
                     ("submission_id", "TEXT", True),
                     ("submission_connection_id", "INTEGER", True),
+                    ("scheduled_at", "INTEGER", True),
+                    ("next_attempt_at", "INTEGER", True),
+                    ("attempt_count", "INTEGER", False),
+                    ("updated_at", "INTEGER", True),
+                    ("schedule_timezone", "TEXT", True),
+                    ("schedule_request_hash", "TEXT", True),
+                    ("claim_id", "TEXT", True),
+                    ("claim_expires_at", "INTEGER", True),
                 ],
             )
             self.assertEqual(
