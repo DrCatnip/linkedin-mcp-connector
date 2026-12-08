@@ -4,14 +4,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import OperationalError
 
-from db_models import Base
 from migration_safety import (
     EMPTY_DATABASE,
     UNVERSIONED_MATCH,
@@ -22,7 +23,7 @@ from verify_migration_schema import inspect_migration_target
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
 ALEMBIC_CONFIG = PROJECT_DIRECTORY / "alembic.ini"
 BASELINE_REVISION = "0001_baseline"
-HEAD_REVISION = "0002_connection_ownership"
+HEAD_REVISION = "0003_publish_submissions"
 
 
 class MigrationTests(unittest.TestCase):
@@ -48,12 +49,10 @@ class MigrationTests(unittest.TestCase):
     def alembic_config(self):
         return Config(str(ALEMBIC_CONFIG))
 
-    def initialize_current_schema(self):
-        engine = create_engine("sqlite:///" + self.database_path.as_posix())
-        try:
-            Base.metadata.create_all(engine)
-        finally:
-            engine.dispose()
+    def initialize_unversioned_baseline(self):
+        command.upgrade(self.alembic_config(), BASELINE_REVISION)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute("DROP TABLE alembic_version")
 
     def create_consistent_backup(self):
         source = sqlite3.connect(str(self.database_path))
@@ -117,6 +116,8 @@ class MigrationTests(unittest.TestCase):
                     ("error_message", "TEXT", True),
                     ("created_at", "TIMESTAMP", True),
                     ("published_at", "TIMESTAMP", True),
+                    ("submission_id", "TEXT", True),
+                    ("submission_connection_id", "INTEGER", True),
                 ],
             )
             self.assertEqual(
@@ -192,7 +193,7 @@ class MigrationTests(unittest.TestCase):
     def test_programmatic_stamp_requires_backup_confirmation_and_matching_schema(
         self,
     ):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
 
         config = self.alembic_config()
         with self.assertRaisesRegex(RuntimeError, "Stamping requires"):
@@ -226,8 +227,32 @@ class MigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
+        command.upgrade(config, "head")
+        self.assertEqual(inspect_migration_target(), VERSIONED_MATCH)
+
+    def test_failed_submission_upgrade_rolls_back_schema_changes(self):
+        config = self.alembic_config()
+        ownership_revision = "0002_connection_ownership"
+        command.upgrade(config, ownership_revision)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                "CREATE INDEX uq_linkedin_posts_user_submission ON users (created_at)"
+            )
+
+        with self.assertRaisesRegex(OperationalError, "index .* already exists"):
+            command.upgrade(config, "head")
+
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(linkedin_posts)")
+            }
+            self.assertNotIn("submission_id", columns)
+            self.assertNotIn("submission_connection_id", columns)
+            revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+            self.assertEqual(revision, (ownership_revision,))
+
     def test_mismatched_backup_schema_blocks_stamp(self):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
 
         engine = create_engine("sqlite:///" + self.backup_path.as_posix())
         try:
@@ -250,7 +275,7 @@ class MigrationTests(unittest.TestCase):
                 command.stamp(config, BASELINE_REVISION)
 
     def test_mismatched_live_schema_blocks_stamp(self):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
         self.create_consistent_backup()
 
         engine = create_engine("sqlite:///" + self.database_path.as_posix())
@@ -276,7 +301,7 @@ class MigrationTests(unittest.TestCase):
     def test_programmatic_upgrade_rejects_existing_unversioned_database_unchanged(
         self,
     ):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
         engine = create_engine("sqlite:///" + self.database_path.as_posix())
         try:
             tables_before = set(inspect(engine).get_table_names())
@@ -293,7 +318,7 @@ class MigrationTests(unittest.TestCase):
             engine.dispose()
 
     def test_cli_upgrade_rejects_existing_unversioned_database_unchanged(self):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
 
         environment = os.environ.copy()
         environment["MIGRATION_DATABASE_PATH"] = str(self.database_path)
@@ -347,7 +372,7 @@ class MigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
         with patch.dict(
             os.environ,
             {"MIGRATION_DATABASE_PATH": str(self.database_path)},
@@ -375,7 +400,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(inspect_migration_target(), VERSIONED_MATCH)
 
     def test_empty_alembic_version_table_is_not_reported_as_versioned(self):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
         engine = create_engine("sqlite:///" + self.database_path.as_posix())
         try:
             with engine.begin() as connection:
@@ -395,7 +420,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(inspect_migration_target(), UNVERSIONED_MATCH)
 
     def test_alembic_cli_stamp_requires_explicit_backup_confirmation(self):
-        self.initialize_current_schema()
+        self.initialize_unversioned_baseline()
 
         environment = os.environ.copy()
         environment["MIGRATION_DATABASE_PATH"] = str(self.database_path)

@@ -1,33 +1,61 @@
-
-import os
 import secrets
+import sqlite3
+from html import escape
 from urllib.parse import urlencode
+from uuid import UUID, uuid4
 
 import requests
+from cryptography.fernet import InvalidToken
 from dotenv import load_dotenv
-from flask import Flask, redirect, request, session
 
-from saas_db import initialize_database, save_connection
+from flask import (
+    Flask,
+    flash,
+    get_flashed_messages,
+    redirect,
+    request,
+    session,
+    url_for,
+)
+from flask_wtf.csrf import CSRFProtect, generate_csrf
+from markupsafe import Markup
+from werkzeug.security import (
+    check_password_hash,
+    generate_password_hash,
+)
 
+from config import load_config
+from saas_db import (
+    authorize_post_dispatch,
+    create_user,
+    decrypt_access_token,
+    delete_connection_for_user,
+    get_connections_for_user,
+    get_or_create_post_submission,
+    get_posts_for_user,
+    get_user_by_email,
+    get_user_by_id,
+    initialize_database,
+    save_connection,
+    update_post_attempt,
+)
+from linkedin_client import (
+    MAX_POST_LENGTH,
+    LinkedInPublishError,
+    LinkedInPublishUncertainError,
+    publish_text_post_for_member,
+)
 
 load_dotenv()
 
 app = Flask(__name__)
+app.config.from_mapping(load_config())
 
-# For local development only.
-# Set FLASK_SECRET_KEY in .env before deployment.
-app.secret_key = os.getenv(
-    "FLASK_SECRET_KEY",
-    secrets.token_hex(32),
-)
+csrf = CSRFProtect(app)
 
-CLIENT_ID = os.getenv("LINKEDIN_CLIENT_ID")
-CLIENT_SECRET = os.getenv("LINKEDIN_CLIENT_SECRET")
-
-REDIRECT_URI = os.getenv(
-    "LINKEDIN_REDIRECT_URI",
-    "http://127.0.0.1:3000/redirect",
-)
+CLIENT_ID = app.config["LINKEDIN_CLIENT_ID"]
+CLIENT_SECRET = app.config["LINKEDIN_CLIENT_SECRET"]
+REDIRECT_URI = app.config["LINKEDIN_REDIRECT_URI"]
 
 AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
@@ -36,107 +64,638 @@ USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 SCOPES = "openid profile email w_member_social"
 
 
-@app.route("/")
-def home():
-    return """
+def csrf_field():
+    return Markup(
+        '<input type="hidden" name="csrf_token" value="'
+        + escape(generate_csrf())
+        + '">'
+    )
+
+
+app.jinja_env.globals["csrf_field"] = csrf_field
+
+
+def page(title, content):
+    return f"""
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
-        <title>Social Publisher</title>
-
+        <meta name="viewport"
+              content="width=device-width, initial-scale=1.0">
+        <title>{escape(title)} - Social Publisher</title>
         <style>
-            * {
-                box-sizing: border-box;
-            }
-
-            body {
+            * {{ box-sizing: border-box; }}
+            body {{
                 font-family: Arial, sans-serif;
                 background: #f3f6fb;
-                display: flex;
-                justify-content: center;
-                align-items: center;
-                min-height: 100vh;
                 margin: 0;
-            }
-
-            .card {
+                padding: 35px 15px;
+                color: #172033;
+            }}
+            .card {{
                 background: white;
-                padding: 42px;
-                border-radius: 18px;
-                text-align: center;
-                width: 90%;
-                max-width: 480px;
-                box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
-            }
-
-            h1 {
-                color: #1d4ed8;
-                margin-bottom: 12px;
-            }
-
-            p {
-                color: #555;
-                line-height: 1.6;
-            }
-
-            .linkedin-button {
+                width: 100%;
+                max-width: 980px;
+                margin: 30px auto;
+                padding: 32px;
+                border-radius: 16px;
+                box-shadow: 0 8px 30px rgba(0,0,0,.07);
+            }}
+            h1 {{ color: #1d4ed8; }}
+            label {{
+                display: block;
+                margin: 16px 0 6px;
+                font-weight: bold;
+            }}
+            input {{
+                width: 100%;
+                padding: 12px;
+                border: 1px solid #ccd3df;
+                border-radius: 7px;
+            }}
+            select, textarea {{
+                width: 100%;
+                padding: 12px;
+                border: 1px solid #ccd3df;
+                border-radius: 7px;
+                font: inherit;
+            }}
+            textarea {{
+                min-height: 180px;
+                resize: vertical;
+            }}
+            button, .button {{
                 display: inline-block;
-                margin-top: 22px;
-                padding: 14px 26px;
+                border: 0;
                 background: #0a66c2;
                 color: white;
+                padding: 12px 18px;
+                border-radius: 7px;
                 text-decoration: none;
-                border-radius: 8px;
+                cursor: pointer;
+                margin-top: 16px;
                 font-weight: bold;
-            }
-
-            .linkedin-button:hover {
-                background: #004182;
-            }
-
-            .note {
-                font-size: 12px;
-                color: #888;
-                margin-top: 25px;
-            }
+            }}
+            .secondary {{
+                background: #475569;
+            }}
+            .danger {{
+                background: #b91c1c;
+            }}
+            .muted {{ color: #64748b; }}
+            .connection {{
+                border: 1px solid #e2e8f0;
+                padding: 16px;
+                border-radius: 10px;
+                margin: 14px 0;
+            }}
+            .inline {{ display: inline; }}
+            .composer-grid {{
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+                gap: 20px;
+                align-items: start;
+                margin-top: 20px;
+            }}
+            .post-preview {{
+                min-height: 180px;
+                padding: 16px;
+                border: 1px solid #e2e8f0;
+                border-radius: 10px;
+                background: #f8fafc;
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+            }}
+            .post-text {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
+            .notice {{
+                padding: 12px 16px;
+                border-radius: 8px;
+                margin: 16px 0;
+            }}
+            .notice-success {{ background: #dcfce7; color: #166534; }}
+            .notice-error {{ background: #fee2e2; color: #991b1b; }}
+            .notice-warning {{ background: #fef3c7; color: #92400e; }}
+            .history-item {{
+                border-top: 1px solid #e2e8f0;
+                padding: 18px 0;
+            }}
+            .status {{ font-weight: bold; text-transform: capitalize; }}
+            @media (max-width: 680px) {{
+                .card {{ padding: 22px; }}
+                .composer-grid {{ grid-template-columns: 1fr; }}
+            }}
         </style>
     </head>
-
     <body>
-        <div class="card">
-            <h1>Social Publisher</h1>
-
-            <p>
-                Connect your LinkedIn account to get started
-                with AI-assisted social publishing.
-            </p>
-
-            <a class="linkedin-button" href="/connect/linkedin">
-                Connect LinkedIn
-            </a>
-
-            <p class="note">
-                Local development prototype
-            </p>
-        </div>
+        <main class="card">
+            {content}
+        </main>
     </body>
     </html>
     """
 
 
+def current_user():
+    user_id = session.get("user_id")
+
+    if not user_id:
+        return None
+
+    return get_user_by_id(user_id)
+
+
+def login_required():
+    if not current_user():
+        return redirect(url_for("login"))
+
+    return None
+
+
+@app.route("/")
+def home():
+    if current_user():
+        return redirect(url_for("dashboard"))
+
+    content = """
+        <h1>Social Publisher</h1>
+        <p>AI-assisted social publishing, starting with LinkedIn.</p>
+        <a class="button" href="/signup">Create account</a>
+        <a class="button secondary" href="/login">Log in</a>
+        <p class="muted">Local development prototype</p>
+    """
+
+    return page("Home", content)
+
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if current_user():
+        return redirect(url_for("dashboard"))
+
+    error = ""
+
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+
+        if not email or "@" not in email:
+            error = "Please enter a valid email address."
+        elif len(password) < 10:
+            error = "Password must be at least 10 characters."
+        else:
+            existing_user = get_user_by_email(email)
+
+            if existing_user:
+                error = "An account with this email already exists."
+            else:
+                password_hash = generate_password_hash(password)
+
+                try:
+                    user_id = create_user(email, password_hash)
+                    session.clear()
+                    session.permanent = True
+                    session["user_id"] = user_id
+
+                    return redirect(url_for("dashboard"))
+
+                except Exception:
+                    app.logger.exception("Signup failed")
+                    error = "Could not create your account."
+
+    content = f"""
+        <h1>Create your account</h1>
+        <p>{escape(error)}</p>
+
+        <form method="POST">
+            { csrf_field() }
+            <label>Email</label>
+            <input type="email" name="email"
+                   autocomplete="email" required>
+
+            <label>Password</label>
+            <input type="password" name="password"
+                   autocomplete="new-password"
+                   minlength="10" required>
+
+            <button type="submit">Sign up</button>
+        </form>
+
+        <p>Already registered? <a href="/login">Log in</a></p>
+    """
+
+    return page("Sign up", content)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if current_user():
+        return redirect(url_for("dashboard"))
+
+    error = ""
+
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+
+        user = get_user_by_email(email)
+
+        if user and check_password_hash(
+            user["password_hash"], password
+        ):
+            session.clear()
+            session.permanent = True
+            session["user_id"] = user["id"]
+
+            return redirect(url_for("dashboard"))
+
+        error = "Email or password is incorrect."
+
+    content = f"""
+        <h1>Log in</h1>
+        <p>{escape(error)}</p>
+
+        <form method="POST">
+            { csrf_field() }
+            <label>Email</label>
+            <input type="email" name="email"
+                   autocomplete="email" required>
+
+            <label>Password</label>
+            <input type="password" name="password"
+                   autocomplete="current-password" required>
+
+            <button type="submit">Log in</button>
+        </form>
+
+        <p>New here? <a href="/signup">Create an account</a></p>
+    """
+
+    return page("Log in", content)
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("home"))
+
+
+@app.route("/dashboard")
+def dashboard():
+    user = current_user()
+
+    if not user:
+        return redirect(url_for("login"))
+
+    connections = get_connections_for_user(user["id"])
+
+    connection_html = ""
+    connection_options = ""
+
+    if connections:
+        for connection in connections:
+            name = escape(connection["name"] or "LinkedIn member")
+            email = escape(connection["linkedin_email"] or "")
+            connected_at = escape(str(connection["connected_at"]))
+            connection_options += (
+                f'<option value="{connection["id"]}">{name}'
+                f'{(" - " + email) if email else ""}</option>'
+            )
+
+            connection_html += f"""
+                <div class="connection">
+                    <strong>{name}</strong>
+                    <p>{email}</p>
+                    <p class="muted">Connected: {connected_at}</p>
+
+                    <form method="POST" action="/disconnect/{connection['id']}">
+                        { csrf_field() }
+                        <button class="danger" type="submit">
+                            Disconnect
+                        </button>
+                    </form>
+                </div>
+            """
+    else:
+        connection_html = """
+            <p>No LinkedIn accounts connected yet.</p>
+        """
+
+    if connections:
+        composer_html = f"""
+            <section aria-labelledby="composer-heading">
+                <h2 id="composer-heading">Create a LinkedIn post</h2>
+                <p class="muted">Write, review your preview, then confirm to publish.</p>
+                <form method="POST" action="/publish" id="publish-form">
+                    { csrf_field() }
+                    <input type="hidden" name="submission_id" value="{uuid4()}">
+                    <label for="connection-id">Publish from</label>
+                    <select id="connection-id" name="connection_id" required>
+                        {connection_options}
+                    </select>
+
+                    <label for="post-text">Post text</label>
+                    <textarea id="post-text" name="text" required
+                              aria-describedby="character-count"></textarea>
+                    <p id="character-count" class="muted">0 / {MAX_POST_LENGTH} characters</p>
+
+                    <div class="composer-grid">
+                        <div>
+                            <h3>Preview</h3>
+                            <div id="post-preview" class="post-preview"
+                                 aria-live="polite">Your post preview will appear here.</div>
+                        </div>
+                        <div>
+                            <p class="muted">Review the preview before publishing.
+                               LinkedIn may not allow a published post to be recalled.</p>
+                            <input type="hidden" name="confirm_publish"
+                                   id="confirm-publish" value="">
+                            <button type="submit">Publish to LinkedIn</button>
+                        </div>
+                    </div>
+                </form>
+            </section>
+            <script>
+                (function () {{
+                    const form = document.getElementById("publish-form");
+                    const textarea = document.getElementById("post-text");
+                    const preview = document.getElementById("post-preview");
+                    const count = document.getElementById("character-count");
+                    const confirmation = document.getElementById("confirm-publish");
+                    const publishButton = form.querySelector('button[type="submit"]');
+
+                    function updatePreview() {{
+                        const text = textarea.value;
+                        const characterCount = Array.from(text).length;
+                        preview.textContent = text || "Your post preview will appear here.";
+                        count.textContent = characterCount + " / {MAX_POST_LENGTH} characters";
+                        count.classList.toggle(
+                            "notice-error",
+                            characterCount > {MAX_POST_LENGTH}
+                        );
+                    }}
+
+                    textarea.addEventListener("input", updatePreview);
+                    form.addEventListener("submit", function (event) {{
+                        if (!textarea.value.trim()) {{
+                            event.preventDefault();
+                            textarea.focus();
+                            return;
+                        }}
+                        if (Array.from(textarea.value).length > {MAX_POST_LENGTH}) {{
+                            event.preventDefault();
+                            window.alert("Posts must be {MAX_POST_LENGTH} characters or fewer.");
+                            return;
+                        }}
+                        if (!window.confirm("Publish this post to the selected LinkedIn account?")) {{
+                            event.preventDefault();
+                            return;
+                        }}
+                        confirmation.value = "yes";
+                        publishButton.disabled = true;
+                        publishButton.textContent = "Publishing...";
+                    }});
+                }})();
+            </script>
+        """
+    else:
+        composer_html = """
+            <section>
+                <h2>Create a LinkedIn post</h2>
+                <p class="muted">Connect a LinkedIn account before composing a post.</p>
+            </section>
+        """
+
+    messages_html = "".join(
+        f'<div class="notice notice-{escape(category)}" role="status">'
+        f'{escape(message)}</div>'
+        for category, message in get_flashed_messages(with_categories=True)
+    )
+
+    history_html = ""
+    for post in get_posts_for_user(user["id"]):
+        status = escape(post["status"].replace("_", " "))
+        post_text = escape(post["post_text"])
+        created_at = escape(str(post["created_at"]))
+        published_at = escape(str(post["published_at"] or ""))
+        post_id = escape(post["linkedin_post_id"] or "")
+        error_message = escape(post["error_message"] or "")
+        unresolved = post["status"] in ("pending_dispatch", "publishing")
+        history_html += f"""
+            <article class="history-item">
+                <p class="status">{status}</p>
+                <p class="post-text">{post_text}</p>
+                <p class="muted">Attempt #{post["id"]} · {created_at}</p>
+                {f'<p class="muted">Published: {published_at}</p>' if published_at else ""}
+                {f'<p class="muted">LinkedIn post ID: {post_id}</p>' if post_id else ""}
+                {f'<p class="notice notice-warning">{error_message}</p>' if error_message else ""}
+                {'<p class="notice notice-warning">The outcome is not recorded yet. '
+                 'Check LinkedIn before submitting again.</p>' if unresolved else ""}
+            </article>
+        """
+    if not history_html:
+        history_html = '<p class="muted">Your published posts will appear here.</p>'
+
+    content = f"""
+        <h1>Your dashboard</h1>
+        <p>Logged in as <strong>{escape(user['email'])}</strong></p>
+        {messages_html}
+
+        <a class="button" href="/connect/linkedin">
+            Connect LinkedIn
+        </a>
+
+        <h2>Your connections</h2>
+        {connection_html}
+
+        {composer_html}
+
+        <section aria-labelledby="history-heading">
+            <h2 id="history-heading">Publishing history</h2>
+            {history_html}
+        </section>
+
+        <form method="POST" action="/logout">
+            { csrf_field() }
+            <button class="secondary" type="submit">Log out</button>
+        </form>
+    """
+
+    return page("Dashboard", content)
+
+
+def save_publish_outcome(post_id, user_id, status, message, linkedin_post_id=None):
+    for _ in range(2):
+        try:
+            if update_post_attempt(
+                post_id,
+                user_id,
+                status,
+                linkedin_post_id=linkedin_post_id,
+                error_message=None if status == "published" else message,
+            ):
+                return True
+        except sqlite3.Error:
+            continue
+        break
+
+    app.logger.error("Could not save %s outcome for publishing attempt %s.", status, post_id)
+    return False
+
+
+def finish_publish(post_id, user_id, status, message, linkedin_post_id=None):
+    saved = save_publish_outcome(post_id, user_id, status, message, linkedin_post_id)
+    if not saved:
+        if status == "published":
+            message = (
+                "LinkedIn confirmed the post, but its history could not be saved. "
+                "Check LinkedIn before trying again."
+            )
+        else:
+            message += " The outcome could not be saved to history."
+        return page(
+            "Publishing outcome",
+            f'<h1>Publishing outcome</h1>'
+            f'<p class="notice notice-warning" role="status">{escape(message)} Attempt #{post_id}.</p>'
+            f'<a class="button" href="{url_for("dashboard")}">Back to dashboard</a>',
+        )
+    category = {"published": "success", "failed": "error", "uncertain": "warning"}
+    flash(message, category[status])
+    return redirect(url_for("dashboard"))
+
+
+def send_immediate_post(linked_account, post_text):
+    try:
+        access_token = decrypt_access_token(linked_account["encrypted_access_token"])
+    except InvalidToken:
+        message = "The saved LinkedIn connection could not be unlocked. Reconnect the account."
+        return "failed", message, None
+    except (RuntimeError, ValueError):
+        return "failed", "Publishing is not configured on this server. Please try again later.", None
+
+    try:
+        linkedin_post_id = publish_text_post_for_member(
+            post_text, access_token, linked_account["linkedin_sub"]
+        )
+    except LinkedInPublishError as error:
+        if error.status_code == 401:
+            message = "LinkedIn rejected the connection. Reconnect your account and try again."
+        elif error.status_code == 403:
+            message = "LinkedIn denied publishing. Check the account's permissions and reconnect if needed."
+        else:
+            message = f"LinkedIn rejected the post (HTTP {error.status_code}). Review it and try again."
+        return "failed", message, None
+    except LinkedInPublishUncertainError:
+        pass
+    except Exception as error:
+        app.logger.error("LinkedIn publishing failed unexpectedly (%s).", type(error).__name__)
+    else:
+        return "published", "Your LinkedIn post was published successfully.", linkedin_post_id
+
+    return "uncertain", (
+        "LinkedIn's response was inconclusive. The post may have been "
+        "published. Check LinkedIn before trying again."
+    ), None
+
+
+@app.route("/publish", methods=["POST"])
+def publish_post():
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+    user_id = user["id"]
+
+    post_text = request.form.get("text", "").strip()
+    if not post_text:
+        flash("Write a post before publishing.", "error")
+        return redirect(url_for("dashboard"))
+    if len(post_text) > MAX_POST_LENGTH:
+        flash(f"Posts must be {MAX_POST_LENGTH} characters or fewer.", "error")
+        return redirect(url_for("dashboard"))
+    if request.form.get("confirm_publish") != "yes":
+        flash("Confirm the publishing prompt before submitting.", "error")
+        return redirect(url_for("dashboard"))
+
+    try:
+        connection_id = int(request.form.get("connection_id", ""))
+        if not 0 < connection_id < 2**63:
+            raise ValueError
+    except ValueError:
+        flash("Select a connected LinkedIn account.", "error")
+        return redirect(url_for("dashboard"))
+
+    try:
+        submission_id = UUID(request.form.get("submission_id", ""))
+        if submission_id.version != 4:
+            raise ValueError
+    except ValueError:
+        flash("Open the dashboard and confirm the post again.", "error")
+        return redirect(url_for("dashboard"))
+
+    try:
+        attempt, created = get_or_create_post_submission(
+            user_id, connection_id, post_text, str(submission_id)
+        )
+    except sqlite3.Error:
+        app.logger.error("Could not reserve a publishing attempt.")
+        flash(
+            "The publishing attempt could not be saved. This request did not send a "
+            "LinkedIn post. Check publishing history before trying again.",
+            "error",
+        )
+        return redirect(url_for("dashboard"))
+
+    if attempt is None:
+        flash("That LinkedIn account is unavailable. Select one of your connected accounts.", "error")
+        return redirect(url_for("dashboard"))
+
+    post_id = attempt["id"]
+    if not created:
+        if attempt["post_text"] != post_text or attempt["submission_connection_id"] != connection_id:
+            flash("This confirmation is already tied to a different post or account. Confirm again.", "error")
+            return redirect(url_for("dashboard"))
+        status = attempt["status"]
+        if status in ("pending_dispatch", "publishing", "uncertain"):
+            flash(
+                f"Attempt #{post_id} already exists. Its outcome may be unresolved. "
+                "Check LinkedIn before submitting again.",
+                "warning",
+            )
+        else:
+            flash(f"Attempt #{post_id} was already submitted. See publishing history for its result.")
+        return redirect(url_for("dashboard"))
+
+    try:
+        linked_account = authorize_post_dispatch(post_id, user_id)
+    except sqlite3.Error:
+        return finish_publish(
+            post_id, user_id, "failed",
+            "Publishing could not be authorized. No request was sent for this attempt.",
+        )
+    if linked_account is None:
+        return finish_publish(
+            post_id, user_id, "failed",
+            "That LinkedIn account was disconnected before publishing. Reconnect it before trying again.",
+        )
+
+    status, message, linkedin_post_id = send_immediate_post(linked_account, post_text)
+    return finish_publish(post_id, user_id, status, message, linkedin_post_id)
+
+
 @app.route("/connect/linkedin")
 def connect_linkedin():
+    if not current_user():
+        return redirect(url_for("login"))
+
     if not CLIENT_ID or not CLIENT_SECRET:
         return "LinkedIn credentials are missing from .env", 500
 
     state = secrets.token_urlsafe(32)
 
     session["oauth_state"] = state
+    session["oauth_user_id"] = session["user_id"]
 
-    authorization_params = {
+    params = {
         "response_type": "code",
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -144,46 +703,42 @@ def connect_linkedin():
         "scope": SCOPES,
     }
 
-    authorization_url = (
-        AUTH_URL + "?" + urlencode(authorization_params)
-    )
-
-    return redirect(authorization_url)
+    return redirect(AUTH_URL + "?" + urlencode(params))
 
 
 @app.route("/redirect")
 def linkedin_callback():
-    # Handle authorization errors from LinkedIn.
     error = request.args.get("error")
 
     if error:
         session.pop("oauth_state", None)
-        return (
-            "LinkedIn authorization was cancelled or failed.",
-            400,
-        )
+        session.pop("oauth_user_id", None)
+        return "LinkedIn authorization was cancelled or failed.", 400
 
-    # Retrieve the authorization code and returned state.
     code = request.args.get("code")
     returned_state = request.args.get("state")
 
-    if not code:
-        return "Authorization code was not received.", 400
-
-    # Validate OAuth state to protect against CSRF.
     expected_state = session.get("oauth_state")
+    oauth_user_id = session.get("oauth_user_id")
 
-    if not expected_state or returned_state != expected_state:
+    if (
+        not code
+        or not expected_state
+        or returned_state != expected_state
+        or not oauth_user_id
+        or session.get("user_id") != oauth_user_id
+    ):
         session.pop("oauth_state", None)
-        return "Invalid OAuth state. Please try again.", 400
+        session.pop("oauth_user_id", None)
+        return "Invalid OAuth session. Please try again.", 400
 
     session.pop("oauth_state", None)
+    session.pop("oauth_user_id", None)
 
     if not CLIENT_ID or not CLIENT_SECRET:
         return "LinkedIn credentials are not configured.", 500
 
     try:
-        # Exchange authorization code for access token.
         token_response = requests.post(
             TOKEN_URL,
             data={
@@ -201,26 +756,18 @@ def linkedin_callback():
                 "LinkedIn token exchange failed: HTTP %s",
                 token_response.status_code,
             )
-            return (
-                "LinkedIn token exchange failed. "
-                "Please try connecting again.",
-                400,
-            )
+            return "LinkedIn token exchange failed.", 400
 
         token_data = token_response.json()
-
         access_token = token_data.get("access_token")
         expires_in = token_data.get("expires_in")
 
         if not access_token:
             return "LinkedIn did not return an access token.", 400
 
-        # Retrieve the authorized LinkedIn member's profile.
         profile_response = requests.get(
             USERINFO_URL,
-            headers={
-                "Authorization": f"Bearer {access_token}"
-            },
+            headers={"Authorization": f"Bearer {access_token}"},
             timeout=30,
         )
 
@@ -229,23 +776,16 @@ def linkedin_callback():
                 "LinkedIn userinfo failed: HTTP %s",
                 profile_response.status_code,
             )
-            return (
-                "Could not retrieve your LinkedIn profile.",
-                400,
-            )
+            return "Could not retrieve LinkedIn profile.", 400
 
         profile = profile_response.json()
-
         linkedin_sub = profile.get("sub")
 
         if not linkedin_sub:
-            return (
-                "LinkedIn profile identifier was missing.",
-                400,
-            )
+            return "LinkedIn profile ID was missing.", 400
 
-        # Save the connection to the local SQLite database.
         save_connection(
+            user_id=oauth_user_id,
             linkedin_sub=linkedin_sub,
             name=profile.get("name"),
             email=profile.get("email"),
@@ -253,38 +793,47 @@ def linkedin_callback():
             expires_in=expires_in,
         )
 
-        return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>LinkedIn Connected</title>
-        </head>
-        <body style="font-family: Arial; text-align: center; padding: 60px;">
-            <h2>LinkedIn connected successfully!</h2>
-            <p>Your LinkedIn connection was saved locally.</p>
-            <p>You can close this browser tab.</p>
-            <a href="/">Return to Social Publisher</a>
-        </body>
-        </html>
-        """
+        return redirect(url_for("dashboard"))
 
     except requests.RequestException:
         app.logger.exception("Could not contact LinkedIn")
-        return (
-            "Could not contact LinkedIn. Please try again.",
-            502,
-        )
+        return "Could not contact LinkedIn. Please try again.", 502
 
     except ValueError:
         app.logger.exception("Invalid response from LinkedIn")
-        return (
-            "LinkedIn returned an unexpected response.",
-            502,
-        )
+        return "LinkedIn returned an unexpected response.", 502
+
+    except Exception:
+        app.logger.exception("Could not save LinkedIn connection")
+        return "Could not save the LinkedIn connection.", 500
+
+
+@app.route("/disconnect/<int:connection_id>", methods=["POST"])
+def disconnect(connection_id):
+    user = current_user()
+
+    if not user:
+        return redirect(url_for("login"))
+
+    # Ownership check: only this user can remove their connection.
+    delete_connection_for_user(
+        connection_id=connection_id,
+        user_id=user["id"],
+    )
+
+    return redirect(url_for("dashboard"))
 
 
 if __name__ == "__main__":
-    initialize_database()
+    if app.config["APP_ENV"] != "development":
+        raise RuntimeError(
+            "The Flask development server can only run with APP_ENV=development."
+        )
+
+    try:
+        initialize_database()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
 
     app.run(
         host="127.0.0.1",

@@ -10,6 +10,81 @@ TOKEN_FILE = Path(__file__).parent / "linkedin_token.json"
 # LinkedIn's versioned Posts API.
 POSTS_URL = "https://api.linkedin.com/rest/posts"
 LINKEDIN_VERSION = "202610"
+MAX_POST_LENGTH = 3000
+
+
+class LinkedInPublishError(RuntimeError):
+    def __init__(self, status_code: int):
+        super().__init__(f"LinkedIn publishing failed with HTTP {status_code}.")
+        self.status_code = status_code
+
+
+class LinkedInPublishUncertainError(RuntimeError):
+    def __init__(self, status_code: int = 0):
+        message = "LinkedIn's response was inconclusive; the post may have been published."
+        if status_code:
+            message = (
+                "LinkedIn's response was inconclusive "
+                f"(HTTP {status_code}); the post may have been published."
+            )
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def publish_text_post_for_member(
+    text: str,
+    access_token: str,
+    member_id: str,
+) -> str | None:
+    """Publish a text post using an explicitly selected LinkedIn member."""
+    post_text = text.strip() if text else ""
+    if not post_text:
+        raise ValueError("Post text cannot be empty.")
+    if len(post_text) > MAX_POST_LENGTH:
+        raise ValueError(
+            f"Post text cannot exceed {MAX_POST_LENGTH} characters."
+        )
+    if not access_token:
+        raise ValueError("LinkedIn access token is missing.")
+    if not member_id:
+        raise ValueError("LinkedIn member ID is missing.")
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Linkedin-Version": LINKEDIN_VERSION,
+        "X-Restli-Protocol-Version": "2.0.0",
+        "Content-Type": "application/json",
+    }
+
+    post_data = {
+        "author": f"urn:li:person:{member_id}",
+        "commentary": post_text,
+        "visibility": "PUBLIC",
+        "distribution": {
+            "feedDistribution": "MAIN_FEED",
+            "targetEntities": [],
+            "thirdPartyDistributionChannels": [],
+        },
+        "lifecycleState": "PUBLISHED",
+        "isReshareDisabledByAuthor": False,
+    }
+
+    try:
+        response = requests.post(
+            POSTS_URL,
+            headers=headers,
+            json=post_data,
+            timeout=30,
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        raise LinkedInPublishUncertainError() from error
+
+    if response.status_code == 201:
+        return response.headers.get("x-restli-id")
+    if response.status_code < 400 or response.status_code == 408 or response.status_code >= 500:
+        raise LinkedInPublishUncertainError(response.status_code)
+    raise LinkedInPublishError(response.status_code)
 
 
 def publish_text_post(text: str) -> str:
@@ -31,13 +106,6 @@ def publish_text_post(text: str) -> str:
     if not access_token:
         raise ValueError("Access token is missing. Please log in again.")
 
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "Linkedin-Version": LINKEDIN_VERSION,
-        "X-Restli-Protocol-Version": "2.0.0",
-        "Content-Type": "application/json",
-    }
-
     # Get the authenticated member's LinkedIn ID.
     profile_response = requests.get(
         "https://api.linkedin.com/v2/userinfo",
@@ -56,31 +124,12 @@ def publish_text_post(text: str) -> str:
     if not member_id:
         raise RuntimeError("LinkedIn did not return a member ID.")
 
-    post_data = {
-        "author": f"urn:li:person:{member_id}",
-        "commentary": text.strip(),
-        "visibility": "PUBLIC",
-        "distribution": {
-            "feedDistribution": "MAIN_FEED",
-            "targetEntities": [],
-            "thirdPartyDistributionChannels": [],
-        },
-        "lifecycleState": "PUBLISHED",
-        "isReshareDisabledByAuthor": False,
-    }
-
-    response = requests.post(
-        POSTS_URL,
-        headers=headers,
-        json=post_data,
-        timeout=30,
+    post_id = publish_text_post_for_member(
+        text,
+        access_token,
+        member_id,
     )
-
-    if response.status_code == 201:
-        post_id = response.headers.get("x-restli-id", "ID unavailable")
-        return f"LinkedIn post published successfully. Post ID: {post_id}"
-
-    raise RuntimeError(
-        f"LinkedIn publishing failed. HTTP {response.status_code}: "
-        f"{response.text[:1000]}"
+    return (
+        "LinkedIn post published successfully. Post ID: "
+        f"{post_id or 'ID unavailable'}"
     )

@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,34 @@ import saas_db
 
 
 class DatabaseConnectionTests(unittest.TestCase):
+    def test_startup_rejects_legacy_database_without_writes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "legacy.sqlite3"
+            with closing(sqlite3.connect(database_path)) as connection, connection:
+                connection.execute("""
+                    CREATE TABLE linkedin_connections (
+                        linkedin_sub TEXT PRIMARY KEY,
+                        name TEXT,
+                        email TEXT,
+                        access_token TEXT NOT NULL,
+                        expires_in INTEGER,
+                        connected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+            before = database_path.read_bytes()
+            with patch.dict(os.environ, {"DATABASE_PATH": str(database_path)}):
+                with self.assertRaisesRegex(RuntimeError, "schema is incompatible"):
+                    saas_db.initialize_database()
+            self.assertEqual(database_path.read_bytes(), before)
+
+    def test_startup_does_not_create_unmigrated_database(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "fresh.sqlite3"
+            with patch.dict(os.environ, {"DATABASE_PATH": str(database_path)}):
+                with self.assertRaisesRegex(RuntimeError, "Initialize it explicitly with Alembic"):
+                    saas_db.initialize_database()
+            self.assertFalse(database_path.exists())
+
     def test_explicit_database_path_is_used(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             database_path = Path(temp_dir) / "configured.sqlite3"

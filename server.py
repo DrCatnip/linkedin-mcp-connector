@@ -1,7 +1,7 @@
 
 from mcp.server.mcpserver import MCPServer
 
-from linkedin_client import publish_text_post
+from linkedin_client import LinkedInPublishUncertainError, publish_text_post
 
 mcp = MCPServer("LinkedIn Connector")
 
@@ -43,6 +43,11 @@ def publish_linkedin_post(
 
     try:
         return publish_text_post(text)
+    except LinkedInPublishUncertainError:
+        return (
+            "LinkedIn publishing outcome is uncertain. The post may have been "
+            "published. Verify LinkedIn before retrying."
+        )
     except Exception as error:
         return f"LinkedIn publishing failed: {error}"
 

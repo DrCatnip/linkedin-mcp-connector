@@ -199,6 +199,59 @@ class OwnershipMigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_submission_upgrade_and_downgrade_preserve_ownership_and_history(self):
+        command.upgrade(self.alembic_config(), OWNERSHIP_REVISION)
+        first_user, second_user, first_connection, second_connection = (
+            self.create_users_and_connections()
+        )
+        post_id = self.create_post(first_user, first_connection)
+        command.upgrade(self.alembic_config(), "head")
+        self.assertEqual(self.get_trigger_names(), OWNERSHIP_TRIGGERS)
+
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            post = connection.execute(
+                "SELECT status, linkedin_post_id, submission_id FROM linkedin_posts WHERE id = ?",
+                (post_id,),
+            ).fetchone()
+            self.assertEqual(post, ("published", "post-123", None))
+            for user_id, connection_id in (
+                (first_user, first_connection), (second_user, second_connection)
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO linkedin_posts (
+                        user_id, connection_id, post_text, status,
+                        submission_id, submission_connection_id
+                    )
+                    VALUES (?, ?, 'Confirmed post', 'pending_dispatch', 'test-submission', ?)
+                    """,
+                    (user_id, connection_id, connection_id),
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "UNIQUE constraint failed"):
+                connection.execute(
+                    """
+                    INSERT INTO linkedin_posts (user_id, connection_id, post_text, status, submission_id)
+                    VALUES (?, ?, 'Repeated post', 'pending_dispatch', 'test-submission')
+                    """,
+                    (first_user, first_connection),
+                )
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "post connection must belong"):
+            self.create_post(second_user, first_connection)
+
+        command.downgrade(self.alembic_config(), OWNERSHIP_REVISION)
+        self.assertEqual(self.get_trigger_names(), OWNERSHIP_TRIGGERS)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute("DELETE FROM linkedin_connections WHERE id = ?", (first_connection,))
+            self.assertEqual(
+                connection.execute(
+                    "SELECT user_id, connection_id, status, linkedin_post_id FROM linkedin_posts WHERE id = ?",
+                    (post_id,),
+                ).fetchone(),
+                (first_user, None, "published", "post-123"),
+            )
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM linkedin_posts").fetchone(), (3,))
+
     def test_connection_delete_preserves_post_when_foreign_keys_are_off(self):
         self.upgrade_to_baseline()
         first_user_id, _, first_connection_id, _ = (

@@ -1,12 +1,14 @@
 import os
+from importlib import import_module
 from pathlib import Path
 from typing import Mapping
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from config import ConfigurationError, resolve_database_path
 from db_models import Base
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import MetaData, create_engine, inspect
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
@@ -53,7 +55,22 @@ def sqlite_database_url(
     return URL.create("sqlite", database=str(database_path))
 
 
-def schema_matches(connection) -> bool:
+def baseline_metadata() -> MetaData:
+    """Build the expected baseline using the original migration in memory."""
+    baseline = import_module(f"migrations.versions.{BASELINE_REVISION}")
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            with Operations.context(MigrationContext.configure(connection)):
+                baseline.upgrade()
+            metadata = MetaData()
+            metadata.reflect(bind=connection)
+            return metadata
+    finally:
+        engine.dispose()
+
+
+def schema_matches(connection, metadata=None) -> bool:
     migration_context = MigrationContext.configure(
         connection,
         opts={
@@ -61,7 +78,8 @@ def schema_matches(connection) -> bool:
             "compare_server_default": True,
         },
     )
-    return not compare_metadata(migration_context, Base.metadata)
+    expected = Base.metadata if metadata is None else metadata
+    return not compare_metadata(migration_context, expected)
 
 
 def inspect_database_schema(connection) -> str:
@@ -71,9 +89,9 @@ def inspect_database_schema(connection) -> str:
         return EMPTY_DATABASE
 
     current_revision = MigrationContext.configure(connection).get_current_revision()
-    matches = schema_matches(connection)
     if current_revision is not None:
-        return VERSIONED_MATCH if matches else VERSIONED_MISMATCH
+        return VERSIONED_MATCH if schema_matches(connection) else VERSIONED_MISMATCH
+    matches = schema_matches(connection, baseline_metadata())
     return UNVERSIONED_MATCH if matches else UNVERSIONED_MISMATCH
 
 
@@ -102,12 +120,13 @@ def require_verified_baseline_backup(
         poolclass=NullPool,
     )
     try:
+        expected = baseline_metadata()
         with backup_engine.connect() as backup_connection:
-            if not schema_matches(backup_connection):
+            if not schema_matches(backup_connection, expected):
                 raise RuntimeError(
                     "The backup schema does not match the baseline; no stamp was applied."
                 )
-        if not schema_matches(live_connection):
+        if not schema_matches(live_connection, expected):
             raise RuntimeError(
                 "The database schema does not match the baseline; no stamp was applied."
             )

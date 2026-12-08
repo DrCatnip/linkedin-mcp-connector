@@ -4,6 +4,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     ForeignKey,
+    Index,
     Integer,
     Text,
     TIMESTAMP,
@@ -76,7 +77,10 @@ class LinkedInConnection(Base):
 
 class LinkedInPost(Base):
     __tablename__ = "linkedin_posts"
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (
+        Index("uq_linkedin_posts_user_submission", "user_id", "submission_id", unique=True),
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(
         Integer,
@@ -94,6 +98,9 @@ class LinkedInPost(Base):
         ForeignKey("linkedin_connections.id", ondelete="SET NULL"),
     )
     post_text: Mapped[str] = mapped_column(Text, nullable=False)
+    submission_id: Mapped[str | None] = mapped_column(Text)
+    # Retain the confirmed account ID even when disconnection clears the foreign key.
+    submission_connection_id: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     linkedin_post_id: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
