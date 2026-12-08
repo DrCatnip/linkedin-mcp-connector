@@ -6,7 +6,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
-from config import resolve_database_path
+from config import postgres_url, resolve_database_path
+from database import (
+    assert_postgres_ready,
+    get_connection as open_database_connection,
+    is_postgres,
+    lock_dispatch_account,
+)
 from migration_safety import (
     EMPTY_DATABASE,
     UNVERSIONED_MATCH,
@@ -14,8 +20,6 @@ from migration_safety import (
     inspect_database_schema,
     sqlite_database_url,
 )
-from sqlite_database import get_connection as open_database_connection
-
 DB_PATH = resolve_database_path()
 
 
@@ -26,7 +30,7 @@ def get_connection():
 
 
 def get_cipher():
-    key = os.getenv("TOKEN_ENCRYPTION_KEY")
+    key = os.getenv("TOKEN_ENCRYPTION_KEY", "").strip()
 
     if not key:
         raise RuntimeError(
@@ -36,8 +40,34 @@ def get_cipher():
     return Fernet(key.encode())
 
 
+def check_database_readiness():
+    if postgres_url() is not None:
+        with get_connection() as connection:
+            assert_postgres_ready(connection)
+        return
+
+    path = resolve_database_path(os.getenv("DATABASE_PATH", str(DB_PATH)))
+    if not path.is_file():
+        raise RuntimeError("Database is missing.")
+    engine = create_engine(sqlite_database_url(path, read_only=True), poolclass=NullPool)
+    try:
+        with engine.connect() as connection:
+            revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
+            if revision != ["0004_scheduled_publishing"]:
+                raise RuntimeError("SQLite schema is out of date.")
+    finally:
+        engine.dispose()
+
+
 def initialize_database():
-    """Check the development database before starting Flask."""
+    """Require a migrated database without modifying it."""
+    if postgres_url() is not None:
+        try:
+            check_database_readiness()
+        except SQLAlchemyError:
+            raise RuntimeError("PostgreSQL schema or connection could not be verified.") from None
+        return
+
     path = resolve_database_path(os.getenv("DATABASE_PATH", str(DB_PATH)))
     if not path.is_file():
         raise RuntimeError(
@@ -75,11 +105,12 @@ def create_user(email, password_hash):
             """
             INSERT INTO users (email, password_hash)
             VALUES (?, ?)
+            RETURNING id
             """,
             (email, password_hash),
         )
 
-        return cursor.lastrowid
+        return cursor.fetchone()["id"]
 
 
 def get_user_by_email(email):
@@ -202,10 +233,11 @@ def create_post_attempt(user_id, connection_id, post_text):
                 status
             )
             VALUES (?, ?, ?, 'publishing')
+            RETURNING id
             """,
             (user_id, connection_id, post_text),
         )
-        return cursor.lastrowid
+        return cursor.fetchone()["id"]
 
 
 def get_or_create_post_submission(user_id, connection_id, post_text, submission_id):
@@ -237,6 +269,8 @@ def get_or_create_post_submission(user_id, connection_id, post_text, submission_
 def authorize_post_dispatch(post_id, user_id):
     """Commit the authorization before returning the current credentials."""
     with get_connection() as connection:
+        if is_postgres(connection) and lock_dispatch_account(connection, post_id) is None:
+            return None
         cursor = connection.execute(
             """
             UPDATE linkedin_posts

@@ -11,6 +11,10 @@ to a SQLite file path. Alembic does not use the application's `DATABASE_PATH`,
 load `.env`, or fall back to the application's default database. Set an
 absolute path to avoid ambiguity.
 
+The production PostgreSQL migration chain uses an explicit
+`MIGRATION_DATABASE_URL` and the `alembic -n postgresql` command.
+See [PostgreSQL initialization and deployment](DEPLOYMENT.md).
+
 Install the pinned dependencies before using Alembic:
 
 ```powershell

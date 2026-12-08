@@ -1,5 +1,6 @@
+import logging
+import os
 import secrets
-import sqlite3
 from html import escape
 from time import time
 from urllib.parse import urlencode
@@ -26,8 +27,11 @@ from werkzeug.security import (
 )
 
 from config import load_config
+from database import DATABASE_ERRORS
+from operational_health import log_event
 from saas_db import (
     authorize_post_dispatch,
+    check_database_readiness,
     create_user,
     decrypt_access_token,
     delete_connection_for_user,
@@ -58,16 +62,13 @@ from scheduling import (
     parse_schedule,
 )
 
-load_dotenv()
+if os.getenv("APP_ENV", "").strip().casefold() != "production":
+    load_dotenv()
 
 app = Flask(__name__)
 app.config.from_mapping(load_config())
 
 csrf = CSRFProtect(app)
-
-CLIENT_ID = app.config["LINKEDIN_CLIENT_ID"]
-CLIENT_SECRET = app.config["LINKEDIN_CLIENT_SECRET"]
-REDIRECT_URI = app.config["LINKEDIN_REDIRECT_URI"]
 
 AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
@@ -225,6 +226,20 @@ def login_required():
     return None
 
 
+@app.get("/health/live")
+def liveness():
+    return {"status": "ok"}, 200, {"Cache-Control": "no-store"}
+
+
+@app.get("/health/ready")
+def readiness():
+    try:
+        check_database_readiness()
+    except (*DATABASE_ERRORS, RuntimeError):
+        return {"status": "unavailable"}, 503, {"Cache-Control": "no-store"}
+    return {"status": "ready"}, 200, {"Cache-Control": "no-store"}
+
+
 @app.route("/")
 def home():
     if current_user():
@@ -273,7 +288,7 @@ def signup():
                     return redirect(url_for("dashboard"))
 
                 except Exception:
-                    app.logger.exception("Signup failed")
+                    log_event(app.logger, logging.ERROR, "signup_failed")
                     error = "Could not create your account."
 
     content = f"""
@@ -555,11 +570,11 @@ def save_publish_outcome(post_id, user_id, status, message, linkedin_post_id=Non
                 error_message=None if status == "published" else message,
             ):
                 return True
-        except sqlite3.Error:
+        except DATABASE_ERRORS:
             continue
         break
 
-    app.logger.error("Could not save %s outcome for publishing attempt %s.", status, post_id)
+    log_event(app.logger, logging.ERROR, "immediate_outcome_write_failed", post_id=post_id, status=status)
     return False
 
 
@@ -607,8 +622,8 @@ def send_immediate_post(linked_account, post_text):
         return "failed", message, None
     except LinkedInPublishUncertainError:
         pass
-    except Exception as error:
-        app.logger.error("LinkedIn publishing failed unexpectedly (%s).", type(error).__name__)
+    except Exception:
+        log_event(app.logger, logging.ERROR, "immediate_dispatch_uncertain")
     else:
         return "published", "Your LinkedIn post was published successfully.", linkedin_post_id
 
@@ -659,8 +674,8 @@ def publish_post():
         attempt, created = get_or_create_post_submission(
             user_id, connection_id, post_text, str(submission_id)
         )
-    except sqlite3.Error:
-        app.logger.error("Could not reserve a publishing attempt.")
+    except DATABASE_ERRORS:
+        log_event(app.logger, logging.ERROR, "immediate_reservation_failed")
         flash(
             "The publishing attempt could not be saved. This request did not send a "
             "LinkedIn post. Check publishing history before trying again.",
@@ -694,7 +709,7 @@ def publish_post():
 
     try:
         linked_account = authorize_post_dispatch(post_id, user_id)
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         return finish_publish(
             post_id, user_id, "failed",
             "Publishing could not be authorized. No request was sent for this attempt.",
@@ -848,7 +863,7 @@ def new_schedule():
         )
     except ScheduleError as error:
         return schedule_form(connections, request.form, error=str(error)), 400
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         return schedule_form(connections, request.form, error="The schedule could not be saved. Try again."), 503
     flash("Post scheduled." if created else "This confirmation was already submitted.", "success")
     return redirect(url_for("dashboard"))
@@ -879,7 +894,7 @@ def edit_schedule(post_id):
         changed = edit_scheduled_post(user["id"], post_id, schedule_from_form(), int(time()))
     except ScheduleError as error:
         return schedule_form(connections, request.form, editing=True, error=str(error)), 400
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         return schedule_form(
             connections, request.form, editing=True, error="The schedule could not be updated. Try again."
         ), 503
@@ -897,7 +912,7 @@ def cancel_schedule(post_id):
         return redirect(url_for("login"))
     try:
         cancelled = post_id < 2**63 and cancel_scheduled_post(user["id"], post_id, int(time()))
-    except sqlite3.Error:
+    except DATABASE_ERRORS:
         flash("The schedule could not be cancelled. Check its status before trying again.", "error")
     else:
         if cancelled:
@@ -912,7 +927,7 @@ def connect_linkedin():
     if not current_user():
         return redirect(url_for("login"))
 
-    if not CLIENT_ID or not CLIENT_SECRET:
+    if not app.config["LINKEDIN_CLIENT_ID"] or not app.config["LINKEDIN_CLIENT_SECRET"]:
         return "LinkedIn credentials are missing from .env", 500
 
     state = secrets.token_urlsafe(32)
@@ -922,8 +937,8 @@ def connect_linkedin():
 
     params = {
         "response_type": "code",
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
+        "client_id": app.config["LINKEDIN_CLIENT_ID"],
+        "redirect_uri": app.config["LINKEDIN_REDIRECT_URI"],
         "state": state,
         "scope": SCOPES,
     }
@@ -960,7 +975,7 @@ def linkedin_callback():
     session.pop("oauth_state", None)
     session.pop("oauth_user_id", None)
 
-    if not CLIENT_ID or not CLIENT_SECRET:
+    if not app.config["LINKEDIN_CLIENT_ID"] or not app.config["LINKEDIN_CLIENT_SECRET"]:
         return "LinkedIn credentials are not configured.", 500
 
     try:
@@ -969,11 +984,12 @@ def linkedin_callback():
             data={
                 "grant_type": "authorization_code",
                 "code": code,
-                "client_id": CLIENT_ID,
-                "client_secret": CLIENT_SECRET,
-                "redirect_uri": REDIRECT_URI,
+                "client_id": app.config["LINKEDIN_CLIENT_ID"],
+                "client_secret": app.config["LINKEDIN_CLIENT_SECRET"],
+                "redirect_uri": app.config["LINKEDIN_REDIRECT_URI"],
             },
             timeout=30,
+            allow_redirects=False,
         )
 
         if not token_response.ok:
@@ -994,6 +1010,7 @@ def linkedin_callback():
             USERINFO_URL,
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=30,
+            allow_redirects=False,
         )
 
         if not profile_response.ok:
@@ -1021,15 +1038,15 @@ def linkedin_callback():
         return redirect(url_for("dashboard"))
 
     except requests.RequestException:
-        app.logger.exception("Could not contact LinkedIn")
+        log_event(app.logger, logging.ERROR, "linkedin_oauth_transport_failed")
         return "Could not contact LinkedIn. Please try again.", 502
 
     except ValueError:
-        app.logger.exception("Invalid response from LinkedIn")
+        log_event(app.logger, logging.ERROR, "linkedin_oauth_invalid_response")
         return "LinkedIn returned an unexpected response.", 502
 
     except Exception:
-        app.logger.exception("Could not save LinkedIn connection")
+        log_event(app.logger, logging.ERROR, "linkedin_oauth_save_failed")
         return "Could not save the LinkedIn connection.", 500
 
 

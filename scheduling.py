@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import InvalidToken
 
+from database import is_postgres, lock_dispatch_account
 from linkedin_client import validate_post_text
 from saas_db import decrypt_access_token, get_connection
 
@@ -169,6 +170,11 @@ def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int) -> bool:
     if schedule.timestamp <= now:
         raise ScheduleError("Choose a publishing time in the future.")
     with get_connection() as db:
+        if is_postgres(db) and db.execute(
+            "SELECT id FROM linkedin_connections WHERE id = ? AND user_id = ? FOR KEY SHARE",
+            (schedule.connection_id, user_id),
+        ).fetchone() is None:
+            return False
         cursor = db.execute(
             """
             UPDATE linkedin_posts
@@ -203,15 +209,16 @@ def cancel_scheduled_post(user_id, post_id, now: int) -> bool:
 def claim_due_post(now: int, lease_seconds: int):
     token = str(uuid4())
     with get_connection() as db:
+        locking = "FOR UPDATE SKIP LOCKED" if is_postgres(db) else ""
         row = db.execute(
-            """
+            f"""
             UPDATE linkedin_posts
             SET status = 'claimed', claim_id = ?, claim_expires_at = ?, updated_at = ?
             WHERE id = (
                 SELECT id FROM linkedin_posts WHERE scheduled_at IS NOT NULL
                   AND ((status = 'scheduled' AND next_attempt_at <= ?)
                     OR (status = 'claimed' AND claim_expires_at <= ?))
-                ORDER BY next_attempt_at, id LIMIT 1
+                ORDER BY next_attempt_at, id LIMIT 1 {locking}
             )
             RETURNING id
             """,
@@ -223,18 +230,25 @@ def claim_due_post(now: int, lease_seconds: int):
 def authorize_scheduled_dispatch(claim: Claim, clock, dispatch_seconds: int):
     """Check current credentials and commit dispatch authorization before sending."""
     with get_connection() as db:
-        db.execute("BEGIN IMMEDIATE")
+        postgres = is_postgres(db)
+        if postgres:
+            lock_dispatch_account(db, claim.post_id)
+        else:
+            db.execute("BEGIN IMMEDIATE")
         now = clock()
+        expiry = "EXTRACT(EPOCH FROM account.connected_at)" if postgres else "unixepoch(account.connected_at)"
+        locking = "FOR UPDATE OF post" if postgres else ""
         row = db.execute(
-            """
+            f"""
             SELECT post.post_text, post.attempt_count, account.id AS account_id,
                    account.linkedin_sub, account.encrypted_access_token,
-                   unixepoch(account.connected_at) + account.expires_in AS expires_at
+                   {expiry} + account.expires_in AS expires_at
             FROM linkedin_posts AS post
             LEFT JOIN linkedin_connections AS account
               ON account.id = post.connection_id AND account.user_id = post.user_id
             WHERE post.id = ? AND post.scheduled_at IS NOT NULL AND post.status = 'claimed'
               AND post.claim_id = ? AND post.claim_expires_at > ?
+            {locking}
             """,
             (claim.post_id, claim.token, now),
         ).fetchone()
@@ -276,11 +290,12 @@ def authorize_scheduled_dispatch(claim: Claim, clock, dispatch_seconds: int):
 
 def finish_dispatch(claim: Claim, outcome: Outcome, now: int) -> bool:
     with get_connection() as db:
+        timestamp = "to_timestamp(CAST(? AS double precision))" if is_postgres(db) else "datetime(?, 'unixepoch')"
         cursor = db.execute(
-            """
+            f"""
             UPDATE linkedin_posts
             SET status = ?, error_message = ?, linkedin_post_id = ?, next_attempt_at = ?,
-                published_at = CASE WHEN ? = 'published' THEN datetime(?, 'unixepoch') END,
+                published_at = CASE WHEN ? = 'published' THEN {timestamp} END,
                 updated_at = ?, claim_id = NULL, claim_expires_at = NULL
             WHERE id = ? AND scheduled_at IS NOT NULL AND status = 'publishing' AND claim_id = ?
             """,
@@ -292,17 +307,19 @@ def finish_dispatch(claim: Claim, outcome: Outcome, now: int) -> bool:
 
 def recover_interrupted_dispatches(now: int) -> int:
     with get_connection() as db:
+        locking = "FOR UPDATE SKIP LOCKED" if is_postgres(db) else ""
         cursor = db.execute(
-            """
+            f"""
             UPDATE linkedin_posts
             SET status = 'uncertain', error_message = ?, next_attempt_at = NULL,
                 claim_id = NULL, claim_expires_at = NULL, updated_at = ?
             WHERE id IN (
                 SELECT id FROM linkedin_posts WHERE scheduled_at IS NOT NULL
                   AND status = 'publishing' AND claim_expires_at <= ?
-                ORDER BY claim_expires_at LIMIT 100
+                ORDER BY claim_expires_at LIMIT 100 {locking}
             )
+              AND status = 'publishing' AND claim_expires_at <= ?
             """,
-            (f"The worker did not record a publishing result. {UNCERTAIN_MESSAGE}", now, now),
+            (f"The worker did not record a publishing result. {UNCERTAIN_MESSAGE}", now, now, now),
         )
         return cursor.rowcount

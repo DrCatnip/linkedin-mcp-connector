@@ -1,0 +1,74 @@
+x-app: &app
+  build: .
+  image: linkedin-publisher:local
+  environment: &app-env
+    APP_ENV: production
+    LOCAL_PRODUCTION_SIMULATION: "1"
+    DATABASE_URL: ${DATABASE_URL:?Set the disposable Compose PostgreSQL URL}
+    TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set a development Fernet key}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  depends_on:
+    db:
+      condition: service_healthy
+  init: true
+  stop_grace_period: 75s
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-publisher_local}
+      POSTGRES_USER: ${POSTGRES_USER:-publisher_local}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a disposable PostgreSQL password}
+    volumes:
+      - publisher_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  web:
+    <<: *app
+    environment:
+      <<: *app-env
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:?Set a distinct development session secret}
+      LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:?Set a development OAuth client ID}
+      LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:?Set a development OAuth secret}
+      LINKEDIN_REDIRECT_URI: ${LINKEDIN_REDIRECT_URI:?Set a development HTTPS OAuth callback}
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+      WEB_TRUSTED_PROXIES: ${WEB_TRUSTED_PROXIES:-}
+    ports:
+      - "127.0.0.1:${HOST_WEB_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "health_probe.py"]
+      interval: 10s
+      timeout: 12s
+      retries: 6
+
+  worker:
+    <<: *app
+    command: ["python", "publish_worker.py"]
+    environment:
+      <<: *app-env
+      PUBLISH_WORKER_POLL_SECONDS: ${PUBLISH_WORKER_POLL_SECONDS:-5}
+      WORKER_HEARTBEAT_PATH: /tmp/linkedin-worker-heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: ${WORKER_HEARTBEAT_MAX_AGE_SECONDS:-420}
+    healthcheck:
+      test: ["CMD", "python", "publish_worker.py", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+
+  migrate:
+    <<: *app
+    profiles: ["tools"]
+    environment:
+      LOCAL_PRODUCTION_SIMULATION: "1"
+      MIGRATION_DATABASE_URL: ${DATABASE_URL:?Set the disposable Compose PostgreSQL URL}
+    command: ["alembic", "-n", "postgresql", "upgrade", "head"]
+
+volumes:
+  publisher_db:

@@ -1,10 +1,13 @@
 import os
 from datetime import timedelta
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
 DEFAULT_DATABASE_PATH = PROJECT_DIRECTORY / "saas_connections.db"
@@ -12,6 +15,42 @@ DEFAULT_DATABASE_PATH = PROJECT_DIRECTORY / "saas_connections.db"
 
 class ConfigurationError(RuntimeError):
     """Raised when required application configuration is invalid."""
+
+
+def postgres_url(
+    environ: Mapping[str, str] | None = None, *, required: bool = False
+) -> URL | None:
+    values = os.environ if environ is None else environ
+    raw = values.get("DATABASE_URL", "").strip()
+    if not raw:
+        if required:
+            raise ConfigurationError("A PostgreSQL DATABASE_URL is required.")
+        return None
+    try:
+        url = make_url(raw)
+        port = url.port
+    except (ArgumentError, ValueError):
+        raise ConfigurationError("DATABASE_URL must be a valid PostgreSQL URL.") from None
+    if (
+        url.drivername not in ("postgres", "postgresql", "postgresql+psycopg")
+        or not all((url.host, url.database, url.username, url.password))
+        or url.host.startswith("/") or "," in url.host
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ConfigurationError("DATABASE_URL must identify one PostgreSQL host, database and login.")
+    if set(url.query) - {"sslmode", "sslrootcert"} or any(
+        not isinstance(value, str) for value in url.query.values()
+    ):
+        raise ConfigurationError("DATABASE_URL accepts only sslmode and sslrootcert options.")
+    mode = url.query.get("sslmode", "verify-full")
+    local_simulation = values.get("LOCAL_PRODUCTION_SIMULATION") == "1"
+    if mode != "verify-full" and not (
+        mode == "disable" and local_simulation and url.host in {"db", "localhost", "127.0.0.1", "::1"}
+    ):
+        raise ConfigurationError("PostgreSQL connections require sslmode=verify-full.")
+    return url.set(
+        drivername="postgresql+psycopg", query={**url.query, "sslmode": mode}
+    )
 
 
 def resolve_database_path(value: str | None = None) -> Path:
@@ -125,6 +164,8 @@ class BaseConfig:
                     "Missing required environment variables: "
                     + ", ".join(missing_linkedin)
                 )
+            if client_id == "your-linkedin-client-id" or client_secret == "your-linkedin-client-secret":
+                raise ConfigurationError("Production OAuth credentials must replace the sample placeholders.")
             try:
                 parsed_redirect = urlparse(redirect_uri)
                 valid_redirect = (
@@ -132,24 +173,28 @@ class BaseConfig:
                     and bool(parsed_redirect.hostname)
                     and not parsed_redirect.username
                     and not parsed_redirect.password
+                    and not parsed_redirect.query
+                    and not parsed_redirect.fragment
+                    and parsed_redirect.path == "/redirect"
                 )
+                parsed_redirect.port
             except ValueError:
                 valid_redirect = False
             if not valid_redirect:
                 raise ConfigurationError(
-                    "LINKEDIN_REDIRECT_URI must be an HTTPS URL in production."
+                    "LINKEDIN_REDIRECT_URI must be an HTTPS URL ending in /redirect in production."
                 )
         elif not redirect_uri:
             redirect_uri = "http://127.0.0.1:3000/redirect"
 
-        database_path = resolve_database_path(
-            environ.get("DATABASE_PATH")
-        )
+        database_url = postgres_url(environ)
+        database_path = None if database_url else resolve_database_path(environ.get("DATABASE_PATH"))
 
         return {
             "APP_ENV": cls.ENVIRONMENT,
             "SECRET_KEY": secret_key,
             "DATABASE_PATH": database_path,
+            "DATABASE_BACKEND": "postgresql" if database_url else "sqlite",
             "LINKEDIN_CLIENT_ID": client_id or None,
             "LINKEDIN_CLIENT_SECRET": client_secret or None,
             "LINKEDIN_REDIRECT_URI": redirect_uri,
@@ -189,6 +234,48 @@ def load_worker_poll_seconds(value: str | None = None) -> int:
     except ValueError:
         pass
     raise ConfigurationError("Worker polling interval must be an integer from 1 to 300 seconds.")
+
+
+def bounded_setting(name, default, minimum, maximum, environ=None):
+    values = os.environ if environ is None else environ
+    try:
+        setting = int(values.get(name, str(default)))
+        if minimum <= setting <= maximum:
+            return setting
+    except ValueError:
+        pass
+    raise ConfigurationError(f"{name} must be an integer from {minimum} to {maximum}.")
+
+
+def web_server_settings(environ=None):
+    values = os.environ if environ is None else environ
+    try:
+        host = ip_address(values.get("WEB_HOST", "127.0.0.1"))
+        proxies = tuple(
+            str(ip_address(value.strip()))
+            for value in values.get("WEB_TRUSTED_PROXIES", "").split(",") if value.strip()
+        )
+        if any(ip_address(proxy).is_unspecified for proxy in proxies):
+            raise ValueError
+    except ValueError:
+        raise ConfigurationError("WEB_HOST and WEB_TRUSTED_PROXIES must contain explicit IP addresses.") from None
+    bind_host = f"[{host}]" if host.version == 6 else str(host)
+    port = bounded_setting("WEB_PORT", 8000, 1, 65535, values)
+    return {
+        "bind": f"{bind_host}:{port}",
+        "forwarded_allow_ips": ",".join(proxies),
+        "workers": bounded_setting("WEB_WORKERS", 2, 1, 32, values),
+        "timeout": bounded_setting("WEB_TIMEOUT_SECONDS", 60, 45, 300, values),
+        "graceful_timeout": bounded_setting("WEB_GRACEFUL_SECONDS", 60, 45, 300, values),
+    }
+
+
+def log_level(environ=None):
+    values = os.environ if environ is None else environ
+    level = values.get("LOG_LEVEL", "INFO").upper()
+    if level not in {"INFO", "WARNING", "ERROR"}:
+        raise ConfigurationError("LOG_LEVEL must be INFO, WARNING, or ERROR.")
+    return level
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> dict:

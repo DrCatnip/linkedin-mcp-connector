@@ -9,3 +9,5 @@ SQLAlchemy==2.1.10
 python-dotenv==1.2.4
 requests==2.34.2
 tzdata==2026.6
+psycopg[binary]==3.3.9
+gunicorn==27.0.1; sys_platform != "win32"

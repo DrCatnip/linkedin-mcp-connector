@@ -3,22 +3,29 @@
 import argparse
 from datetime import UTC
 from email.utils import parsedate_to_datetime
-import json
 import logging
+import os
 import signal
-import sqlite3
 from threading import Event
 import time
 
 from dotenv import load_dotenv
 
-from config import ConfigurationError, load_worker_poll_seconds
+from config import ConfigurationError, load_worker_poll_seconds, log_level, postgres_url
+from database import DATABASE_ERRORS, is_database_contention
 from linkedin_client import (
     LinkedInPublishError,
     LinkedInPublishUncertainError,
     publish_text_post_for_member,
 )
 from saas_db import get_cipher, initialize_database
+from operational_health import (
+    log_event,
+    report_heartbeat,
+    worker_health_max_age,
+    worker_health_path,
+    worker_is_healthy,
+)
 from scheduling import (
     Outcome,
     RECONNECT_MESSAGE,
@@ -40,10 +47,6 @@ MAX_RETRY_DELAY = 86_400
 
 def utc_now() -> int:
     return int(time.time())
-
-
-def log_event(level, event, **fields):
-    LOG.log(level, json.dumps({"event": event, **fields}))
 
 
 def retry_delay(header: str | None, now: int) -> int:
@@ -87,49 +90,50 @@ def process_one(clock=utc_now) -> bool:
     """Process one due job and report whether there may be more work."""
     recovered = recover_interrupted_dispatches(clock())
     if recovered:
-        log_event(logging.WARNING, "interrupted_dispatches", count=recovered)
+        log_event(LOG, logging.WARNING, "interrupted_dispatches", count=recovered)
     claim = claim_due_post(clock(), CLAIM_SECONDS)
     if claim is None:
         return bool(recovered)
 
     dispatch = authorize_scheduled_dispatch(claim, clock, DISPATCH_SECONDS)
     if dispatch is None:
-        log_event(logging.INFO, "dispatch_not_authorized", post_id=claim.post_id)
+        log_event(LOG, logging.INFO, "dispatch_not_authorized", post_id=claim.post_id)
         return True
 
     outcome = publish_dispatch(dispatch, clock)
     for _ in range(2):
         try:
             saved = finish_dispatch(claim, outcome, clock())
-        except sqlite3.Error:
+        except DATABASE_ERRORS:
             continue
         if saved:
-            log_event(logging.INFO, "outcome_saved", post_id=claim.post_id, status=outcome.status)
+            log_event(LOG, logging.INFO, "outcome_saved", post_id=claim.post_id, status=outcome.status)
         else:
-            log_event(logging.WARNING, "dispatch_already_closed", post_id=claim.post_id)
+            log_event(LOG, logging.WARNING, "dispatch_already_closed", post_id=claim.post_id)
         return True
 
-    log_event(logging.ERROR, "outcome_write_failed", post_id=claim.post_id, status=outcome.status)
+    log_event(LOG, logging.ERROR, "outcome_write_failed", post_id=claim.post_id, status=outcome.status)
     return True
 
 
-def run_worker(stop: Event, poll_seconds: int, *, once: bool = False) -> int:
+def run_worker(stop: Event, poll_seconds: int, *, once: bool = False, heartbeat=None) -> int:
     while not stop.is_set():
         try:
             did_work = process_one()
-        except sqlite3.OperationalError as error:
-            code = getattr(error, "sqlite_errorcode", 0) & 255
-            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                log_event(logging.ERROR, "database_operation_failed")
+        except DATABASE_ERRORS as error:
+            if not is_database_contention(error):
+                log_event(LOG, logging.ERROR, "database_operation_failed")
                 return 1
-            log_event(logging.WARNING, "database_busy")
+            log_event(LOG, logging.WARNING, "database_busy")
             if once:
                 return 1
             stop.wait(poll_seconds)
-        except (sqlite3.Error, RuntimeError, ValueError):
-            log_event(logging.ERROR, "worker_operation_failed")
+        except (RuntimeError, ValueError):
+            log_event(LOG, logging.ERROR, "worker_operation_failed")
             return 1
         else:
+            if heartbeat is not None:
+                report_heartbeat(heartbeat)
             if not did_work:
                 if once:
                     break
@@ -139,19 +143,32 @@ def run_worker(stop: Event, poll_seconds: int, *, once: bool = False) -> int:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true", help="Drain currently eligible work and exit.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Drain currently eligible work and exit.")
+    mode.add_argument("--healthcheck", action="store_true", help="Check the local worker heartbeat and exit.")
     parser.add_argument("--poll-interval", help="Polling interval in seconds, overriding the environment.")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    load_dotenv()
+    if args.healthcheck:
+        try:
+            return 0 if worker_is_healthy(worker_health_path(), worker_health_max_age()) else 1
+        except ConfigurationError:
+            return 1
+    if os.getenv("APP_ENV", "").strip().casefold() != "production":
+        load_dotenv()
     try:
+        logging.basicConfig(level=log_level(), format="%(message)s")
         interval = load_worker_poll_seconds(args.poll_interval)
+        health_age = worker_health_max_age()
+        if health_age <= interval:
+            raise ConfigurationError("Worker heartbeat max age must exceed the polling interval.")
+        if os.getenv("APP_ENV", "").strip().casefold() == "production":
+            postgres_url(required=True)
         get_cipher()
         initialize_database()
     except ConfigurationError as error:
         parser.error(str(error))
-    except (RuntimeError, ValueError):
-        log_event(logging.ERROR, "worker_startup_failed",
+    except (*DATABASE_ERRORS, RuntimeError, ValueError):
+        log_event(LOG, logging.ERROR, "worker_startup_failed",
                   guidance="Check token key configuration and the migrated database. See MIGRATIONS.md.")
         return 1
 
@@ -162,7 +179,17 @@ def main(argv=None) -> int:
 
     signal.signal(signal.SIGINT, stop_after_current_job)
     signal.signal(signal.SIGTERM, stop_after_current_job)
-    return run_worker(stop, interval, once=args.once)
+    heartbeat = None if args.once else worker_health_path()
+    log_event(LOG, logging.INFO, "worker_started", once=args.once)
+    try:
+        return run_worker(stop, interval, once=args.once, heartbeat=heartbeat)
+    finally:
+        if heartbeat is not None:
+            try:
+                heartbeat.unlink(missing_ok=True)
+            except OSError:
+                log_event(LOG, logging.ERROR, "worker_heartbeat_cleanup_failed")
+        log_event(LOG, logging.INFO, "worker_stopped")
 
 
 if __name__ == "__main__":

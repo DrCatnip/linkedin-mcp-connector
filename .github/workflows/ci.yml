@@ -1,0 +1,154 @@
+name: Application checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sqlite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pip check
+      - run: python -B verify_tests.py
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: stage6_test
+          POSTGRES_USER: stage6_ci
+          POSTGRES_PASSWORD: synthetic-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U stage6_ci -d stage6_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      STAGE6_TEST_POSTGRES_URL: postgresql://stage6_ci:synthetic-ci-only@127.0.0.1:5432/stage6_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pip check
+      - run: python -B verify_tests.py --postgres
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: stage6a-smoke
+      POSTGRES_DB: smoke_test
+      POSTGRES_USER: smoke_test
+      POSTGRES_PASSWORD: synthetic-compose-only
+      DATABASE_URL: postgresql://smoke_test:synthetic-compose-only@db/smoke_test?sslmode=disable
+      LINKEDIN_CLIENT_ID: synthetic-smoke-id
+      LINKEDIN_CLIENT_SECRET: synthetic-smoke-secret
+      LINKEDIN_REDIRECT_URI: https://publisher.example.test/redirect
+      WEB_TRUSTED_PROXIES: 127.0.0.1
+      LOG_LEVEL: INFO
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Configure disposable smoke environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          override="$RUNNER_TEMP/linkedin-isolated.yaml"
+          cat > "$override" <<'YAML'
+          networks:
+            default:
+              internal: true
+          YAML
+          {
+            echo "COMPOSE_FILE=$PWD/compose.yaml:$override"
+            echo "FLASK_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+            echo "TOKEN_ENCRYPTION_KEY=$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')"
+          } >> "$GITHUB_ENV"
+      - name: Validate Compose and build image
+        run: |
+          docker compose config --quiet
+          docker compose build web
+      - name: Initialize PostgreSQL and migrate explicitly
+        run: |
+          docker compose up -d --wait --wait-timeout 60 db
+          test "$(docker network inspect "${COMPOSE_PROJECT_NAME}_default" --format '{{.Internal}}')" = true
+          docker compose run --rm --no-deps migrate
+      - name: Start Gunicorn and worker and verify health
+        run: |
+          docker compose up -d --no-build --wait --wait-timeout 90 web worker
+          docker compose exec -T web python health_probe.py
+          docker compose exec -T worker python publish_worker.py --healthcheck
+      - name: Verify liveness, HTTPS enforcement, and proxy trust
+        run: |
+          docker compose exec -T web python - <<'PY'
+          from http.client import HTTPConnection
+          from json import loads
+          from os import getuid
+
+          def response(path, forwarded=False):
+              headers = {"Host": "publisher.example.test"}
+              if forwarded:
+                  headers["X-Forwarded-Proto"] = "https"
+              conn = HTTPConnection("127.0.0.1", 8000, timeout=5)
+              try:
+                  conn.request("GET", path, headers=headers)
+                  result = conn.getresponse()
+                  return result.status, result.read()
+              finally:
+                  conn.close()
+
+          assert getuid() != 0
+          code, data = response("/health/live")
+          assert code == 200 and loads(data) == {"status": "ok"}
+          assert response("/")[0] == 400
+          assert response("/", forwarded=True)[0] == 200
+          PY
+          docker compose exec -T worker python - <<'PY'
+          from http.client import HTTPConnection
+          from json import loads
+          from os import getuid
+
+          assert getuid() != 0
+          conn = HTTPConnection("web", 8000, timeout=5)
+          conn.request("GET", "/", headers={
+              "Host": "publisher.example.test", "X-Forwarded-Proto": "https",
+          })
+          response = conn.getresponse()
+          assert response.status == 400 and loads(response.read()) == {"error": "https_required"}
+          conn.close()
+          PY
+      - name: Verify graceful shutdown
+        run: |
+          docker compose stop -t 30 web worker
+          for service in web worker; do
+            container=$(docker compose ps --all --quiet "$service")
+            test "$(docker inspect "$container" --format '{{.State.Status}} {{.State.ExitCode}}')" = "exited 0"
+          done
+          docker compose logs --no-color worker | grep -F '"event": "worker_stopped"'
+      - name: Collect runtime logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Remove disposable smoke database
+        if: always()
+        run: docker compose down --volumes --remove-orphans
