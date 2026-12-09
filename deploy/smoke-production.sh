@@ -86,7 +86,29 @@ phase="migrating PostgreSQL and granting application permissions"
 "${compose[@]}" exec -T --user postgres db psql -X -w -U postgres -d publisher -f /opt/publisher/grant-runtime.sql
 phase="validating Caddy and starting the application"
 "${compose[@]}" run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
-"${compose[@]}" up -d --no-build --wait --wait-timeout 120 web worker caddy
+if ! "${compose[@]}" up -d --no-build --wait --wait-timeout 120 web worker caddy >"$scratch/startup.log" 2>&1; then
+    "${compose[@]}" ps --all --format json >"$scratch/status.log" || true
+    "${compose[@]}" logs --no-color --tail 12 web worker caddy >"$scratch/service.log" 2>&1 || true
+    python3 - "$env_file" "$scratch/startup.log" "$scratch/status.log" "$scratch/service.log" <<'PY'
+from pathlib import Path
+from urllib.parse import urlsplit
+import re
+import sys
+
+values = dict(line.split("=", 1) for line in Path(sys.argv[1]).read_text().splitlines())
+secrets = {value for name, value in values.items() if "SECRET" in name or "KEY" in name}
+secrets.update(urlsplit(values[name]).password for name in ("DATABASE_URL", "MIGRATION_DATABASE_URL"))
+for filename in sys.argv[2:]:
+    message = Path(filename).read_text(errors="replace")
+    for secret in secrets:
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    message = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", message)
+    escaped = message[-2000:].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error file=deploy/smoke-production.sh::{Path(filename).name}: {escaped}")
+PY
+    exit 1
+fi
 
 phase="checking health and copying the test HTTPS CA"
 "${compose[@]}" exec -T web python health_probe.py
