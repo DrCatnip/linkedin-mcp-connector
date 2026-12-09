@@ -7,12 +7,15 @@ umask 077
 scratch=$(mktemp -d /tmp/publisher-restore.XXXXXXXX)
 trap 'pg_ctl -D "$scratch/data" -m fast -w stop >/dev/null 2>&1 || true' EXIT
 
-initdb -D "$scratch/data" --username=postgres --auth-local=peer --auth-host=reject +    --locale=C --encoding=UTF8 --no-sync >/dev/null
-pg_ctl -D "$scratch/data" -l "$scratch/server.log" -w start +    -o "-c listen_addresses='' -c unix_socket_directories=$scratch" >/dev/null
+initdb -D "$scratch/data" --username=postgres --auth-local=peer --auth-host=reject \
+    --locale=C --encoding=UTF8 --no-sync >/dev/null
+pg_ctl -D "$scratch/data" -l "$scratch/server.log" -w start \
+    -o "-c listen_addresses='' -c unix_socket_directories=$scratch" >/dev/null
 
 export PGHOST="$scratch" PGUSER=postgres
 createdb restored_publisher
-pg_restore --dbname=restored_publisher --no-owner --no-privileges +    --exit-on-error --single-transaction
+pg_restore --dbname=restored_publisher --no-owner --no-privileges \
+    --exit-on-error --single-transaction
 
 psql -X -v ON_ERROR_STOP=1 -d restored_publisher <<'SQL'
 DO $check$
