@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Disposable CI stack. Every network is internal and no host ports are published.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -10,6 +10,8 @@ env_file="$scratch/production.env"
 files=(-p "$PUBLISHER_PROJECT" --env-file "$env_file" -f "$root/compose.production.yaml" -f "$scratch/isolated.yaml")
 compose=(docker compose "${files[@]}")
 stack_configured=false
+phase="preparing the disposable configuration"
+trap 'printf "::error file=deploy/smoke-production.sh,line=%s::Production smoke failed during %s.\n" "$LINENO" "$phase" >&2' ERR
 
 cleanup() {
     status=$?
@@ -61,6 +63,7 @@ services:
       - "$scratch/Caddyfile:/etc/caddy/Caddyfile:ro"
 EOF
 
+phase="validating the isolated Compose model"
 "${compose[@]}" config --quiet
 "${compose[@]}" config --format json | jq -e '
     ([.networks[] | .internal] | all) and
@@ -68,24 +71,31 @@ EOF
 ' >/dev/null
 stack_configured=true
 
+phase="building the application image"
 "${compose[@]}" build web
+phase="starting PostgreSQL"
 "${compose[@]}" up -d --wait --wait-timeout 60 db
+phase="bootstrapping PostgreSQL roles"
 "${compose[@]}" exec -T --user postgres db psql -X -w -U postgres -d publisher -f /opt/publisher/bootstrap.sql
 "${compose[@]}" exec -T --user postgres db psql -X -w -v ON_ERROR_STOP=1 -U postgres -d publisher <<SQL
 ALTER ROLE publisher_app PASSWORD '$pg_runtime';
 ALTER ROLE publisher_owner PASSWORD '$pg_owner';
 SQL
+phase="migrating PostgreSQL and granting application permissions"
 "${compose[@]}" run --rm --no-deps migrate
 "${compose[@]}" exec -T --user postgres db psql -X -w -U postgres -d publisher -f /opt/publisher/grant-runtime.sql
+phase="validating Caddy and starting the application"
 "${compose[@]}" run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 "${compose[@]}" up -d --no-build --wait --wait-timeout 120 web worker caddy
 
+phase="checking health and copying the test HTTPS CA"
 "${compose[@]}" exec -T web python health_probe.py
 "${compose[@]}" exec -T worker python publish_worker.py --healthcheck
 "${compose[@]}" cp caddy:/data/caddy/pki/authorities/local/root.crt "$scratch/https-ca.crt"
 chmod 644 "$scratch/https-ca.crt"
 "${compose[@]}" cp "$scratch/https-ca.crt" web:/tmp/https-smoke-ca.crt
 
+phase="probing HTTPS, setup access, and PostgreSQL TLS"
 "${compose[@]}" exec -T web python - <<'PY'
 from http.client import HTTPConnection, HTTPSConnection
 from json import loads
@@ -150,6 +160,7 @@ for overrides in (
 create_user("synthetic-smoke@example.test", "unused-ci-password-hash")
 PY
 
+phase="probing direct Gunicorn forwarding"
 "${compose[@]}" exec -T worker python - <<'PY'
 from http.client import HTTPConnection
 from json import loads
@@ -161,16 +172,19 @@ assert response.status == 400 and loads(response.read()) == {"error": "https_req
 conn.close()
 PY
 
+phase="checking service logs for test sentinels"
 if "${compose[@]}" logs --no-color caddy web | grep -E 'ci-(oauth-query|access-query|cookie)-sentinel'; then
     printf '%s\n' 'Sensitive sentinel reached service logs.' >&2
     exit 1
 fi
 
 # Exercise the operator backup and restore commands, including age decryption.
+phase="creating the encrypted backup and testing restore"
 archive=$(bash "$root/deploy/ops.sh" "$env_file" backup "$scratch/backups" "$recipient")
 bash "$root/deploy/ops.sh" "$env_file" restore-test "$archive" "$scratch/backup.agekey" |
     grep -F 'Restored user rows: 1'
 
+phase="verifying graceful service shutdown"
 "${compose[@]}" stop -t 30 caddy worker web
 for service in caddy worker web; do
     container=$("${compose[@]}" ps --all --quiet "$service")
