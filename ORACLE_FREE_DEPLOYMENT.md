@@ -127,8 +127,10 @@ Caddy is the only public proxy. Its fixed IP on the internal proxy network
 is the exact address trusted by Gunicorn. Caddy ignores public clients'
 forwarded values, sets the upstream HTTPS scheme, and removes competing
 forwarding headers. Keep the proxy subnet disjoint from the OCI VCN and
-other Docker networks. If changing it, change both `PROXY_SUBNET` and
-`PROXY_IPV4`. Access and error logs omit request and response headers and
+other Docker networks. If changing it, set `PROXY_SUBNET`,
+`PROXY_DYNAMIC_SUBNET`, and `PROXY_IPV4` together. Keep the dynamic range inside
+the proxy subnet and keep Caddy's static address outside the dynamic range.
+Access and error logs omit request and response headers and
 request URIs. Callback access logging is skipped.
 [Caddy reverse proxy header defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 

@@ -181,6 +181,8 @@ networks:
     ipam:
       config:
         - subnet: ${PROXY_SUBNET:-172.30.62.0/28}
+          # Keep Caddy's trusted static address outside the dynamic pool.
+          ip_range: ${PROXY_DYNAMIC_SUBNET:-172.30.62.8/29}
   outbound:
   edge:
 
