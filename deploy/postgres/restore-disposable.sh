@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+# A fresh cluster, a private socket, and an isolated container. This command
+# accepts an archive on stdin and has no option for targeting another database.
+scratch=$(mktemp -d /tmp/publisher-restore.XXXXXXXX)
+trap 'pg_ctl -D "$scratch/data" -m fast -w stop >/dev/null 2>&1 || true' EXIT
+
+initdb -D "$scratch/data" --username=postgres --auth-local=peer --auth-host=reject +    --locale=C --encoding=UTF8 --no-sync >/dev/null
+pg_ctl -D "$scratch/data" -l "$scratch/server.log" -w start +    -o "-c listen_addresses='' -c unix_socket_directories=$scratch" >/dev/null
+
+export PGHOST="$scratch" PGUSER=postgres
+createdb restored_publisher
+pg_restore --dbname=restored_publisher --no-owner --no-privileges +    --exit-on-error --single-transaction
+
+psql -X -v ON_ERROR_STOP=1 -d restored_publisher <<'SQL'
+DO $check$
+BEGIN
+    IF (SELECT count(*) FROM public.alembic_version) <> 1
+       OR to_regclass('public.users') IS NULL
+       OR to_regclass('public.linkedin_connections') IS NULL
+       OR NOT EXISTS (
+           SELECT FROM pg_constraint
+           WHERE conrelid = 'public.linkedin_posts'::regclass
+             AND conname = 'fk_posts_owned_connection'
+             AND contype = 'f' AND confdeltype = 'n' AND convalidated
+       )
+    THEN
+        RAISE EXCEPTION 'Restored publisher schema or ownership constraint did not validate';
+    END IF;
+END
+$check$;
+SELECT 'Restored user rows: ' || count(*) FROM public.users;
+SQL
+printf '%s\n' 'Disposable restore finished; publisher schema and ownership constraint verified.'

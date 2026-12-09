@@ -13,6 +13,9 @@ Windows development can continue using the Flask development entry point and
 SQLite. PostgreSQL requires version 15 or newer. Scheduling does not require
 Redis or another queue service.
 
+For the single-VM production Compose stack with Caddy and a zero-cost
+infrastructure target, use the [Oracle Always Free runbook](ORACLE_FREE_DEPLOYMENT.md).
+
 ## Local SQLite on Windows
 
 Use a disposable database when trying migrations for the first time.

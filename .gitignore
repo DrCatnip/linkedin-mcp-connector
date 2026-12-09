@@ -27,3 +27,6 @@ secrets.local.json
 *.key
 *.pem
 *.p12
+*.age
+*.agekey
+*.dump

@@ -17,3 +17,8 @@
 **/*.pem
 **/*.key
 **/*.p12
+**/*.crt
+**/*.age
+**/*.agekey
+**/*.dump
+deploy/

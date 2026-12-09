@@ -1,0 +1,190 @@
+name: linkedin-production
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app: &app
+  build: .
+  image: ${PUBLISHER_IMAGE:?Choose an image tag for this release}
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 75s
+  logging: *logging
+  security_opt: [no-new-privileges:true]
+  depends_on:
+    db:
+      condition: service_healthy
+  volumes:
+    - type: bind
+      source: ${PG_TLS_DIR:?Set the absolute PostgreSQL TLS directory}/ca.crt
+      target: /run/publisher-ca/ca.crt
+      read_only: true
+      bind:
+        create_host_path: false
+
+x-runtime: &runtime
+  APP_ENV: production
+  LOCAL_PRODUCTION_SIMULATION: "0"
+  DATABASE_URL: ${DATABASE_URL:?Set the verified publisher_app database URL}
+  TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set the application Fernet key}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  db:
+    image: postgres:17-bookworm
+    entrypoint: ["bash", "/opt/publisher/postgres-entrypoint.sh"]
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/publisher-tls/server.crt
+      - -c
+      - ssl_key_file=/run/publisher-tls/server.key
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - hba_file=/opt/publisher/pg_hba.conf
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - max_connections=20
+      - -c
+      - shared_buffers=64MB
+    environment:
+      POSTGRES_DB: publisher
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin_password
+      POSTGRES_INITDB_ARGS: "--auth-local=peer --auth-host=scram-sha-256"
+    secrets: [pg_admin_password]
+    volumes:
+      - publisher_db:/var/lib/postgresql/data
+      - ./deploy/postgres:/opt/publisher:ro
+      - type: bind
+        source: ${PG_TLS_DIR:?Set the absolute PostgreSQL TLS directory}
+        target: /run/publisher-tls-source
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs: [/run/publisher-tls]
+    shm_size: 128m
+    healthcheck:
+      # The image's temporary init server also has a Unix socket. Wait for
+      # the final postgres process to become PID 1 before checking it.
+      test: ["CMD-SHELL", "test \"$$(cat /proc/1/comm)\" = postgres && gosu postgres pg_isready -q -U postgres -d publisher"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [database]
+    restart: unless-stopped
+    stop_grace_period: 90s
+    logging: *logging
+
+  web:
+    <<: *app
+    environment:
+      <<: *runtime
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:?Set a distinct Flask session secret}
+      LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:?Set the LinkedIn OAuth client ID}
+      LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:?Set the LinkedIn OAuth client secret}
+      LINKEDIN_REDIRECT_URI: https://${PUBLIC_HOSTNAME:?Set the public DNS hostname}/redirect
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "8000"
+      WEB_WORKERS: ${WEB_WORKERS:-1}
+      WEB_TRUSTED_PROXIES: ${PROXY_IPV4:-172.30.62.2}
+    healthcheck:
+      test: ["CMD", "python", "health_probe.py"]
+      interval: 15s
+      timeout: 12s
+      retries: 4
+    networks: [proxy, database, outbound]
+
+  worker:
+    <<: *app
+    command: ["python", "publish_worker.py"]
+    environment:
+      <<: *runtime
+      PUBLISH_WORKER_POLL_SECONDS: ${PUBLISH_WORKER_POLL_SECONDS:-5}
+      WORKER_HEARTBEAT_PATH: /tmp/linkedin-worker-heartbeat
+      WORKER_HEARTBEAT_MAX_AGE_SECONDS: ${WORKER_HEARTBEAT_MAX_AGE_SECONDS:-420}
+    healthcheck:
+      test: ["CMD", "python", "publish_worker.py", "--healthcheck"]
+      interval: 20s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks: [database, outbound]
+
+  caddy:
+    image: caddy:2.11-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_HOSTNAME: ${PUBLIC_HOSTNAME:?Set the public DNS hostname}
+      ACME_EMAIL: ${ACME_EMAIL:?Set the ACME contact address}
+      SETUP_CLIENT_CIDR: ${SETUP_CLIENT_CIDR:?Set the operator IP or narrow CIDR}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      edge:
+      proxy:
+        ipv4_address: ${PROXY_IPV4:-172.30.62.2}
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    logging: *logging
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/alive"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+  migrate:
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    environment:
+      LOCAL_PRODUCTION_SIMULATION: "0"
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set the verified publisher_owner migration URL}
+    command: ["alembic", "-n", "postgresql", "upgrade", "head"]
+    networks: [database]
+
+  restore:
+    image: postgres:17-bookworm
+    profiles: [tools]
+    network_mode: none
+    user: postgres
+    entrypoint: ["bash", "/opt/publisher/restore-disposable.sh"]
+    volumes:
+      - ./deploy/postgres/restore-disposable.sh:/opt/publisher/restore-disposable.sh:ro
+    init: true
+    logging: *logging
+
+secrets:
+  pg_admin_password:
+    file: ${PG_ADMIN_PASSWORD_FILE:?Set the absolute PostgreSQL bootstrap password file}
+
+networks:
+  database:
+    internal: true
+  proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${PROXY_SUBNET:-172.30.62.0/28}
+  outbound:
+  edge:
+
+volumes:
+  publisher_db:
+  caddy_data:
+  caddy_config:

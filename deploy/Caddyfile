@@ -1,0 +1,61 @@
+{
+	admin off
+	email {$ACME_EMAIL}
+	servers {
+		protocols h1 h2
+	}
+	log default {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+				uri delete
+				url delete
+				error delete
+			}
+		}
+	}
+}
+
+https://{$PUBLIC_HOSTNAME} {
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request delete
+				resp_headers delete
+				user_id delete
+			}
+		}
+	}
+	log_skip /redirect
+
+	header {
+		-Server
+		>Strict-Transport-Security "max-age=31536000"
+		>X-Content-Type-Options "nosniff"
+		>Referrer-Policy "no-referrer"
+		>X-Frame-Options "DENY"
+	}
+
+	@outside_setup not remote_ip {$SETUP_CLIENT_CIDR}
+	handle @outside_setup {
+		respond "Access restricted during setup." 403
+	}
+	handle {
+		reverse_proxy web:8000 {
+			header_up -Forwarded
+			header_up -X-Forwarded-Ssl
+			header_up -X-Forwarded-Protocol
+			header_up -X-Forwarded-Port
+		}
+	}
+}
+
+http://:8081 {
+	bind 127.0.0.1
+	respond /alive "ok" 200
+}

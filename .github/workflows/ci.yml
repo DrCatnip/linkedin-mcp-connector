@@ -152,3 +152,28 @@ jobs:
       - name: Remove disposable smoke database
         if: always()
         run: docker compose down --volumes --remove-orphans
+
+  production:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Confirm native runner and install smoke-test encryption tool
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          sudo apt-get update
+          sudo apt-get install -y age
+      - name: Test isolated production stack, HTTPS, and encrypted restore
+        run: bash deploy/smoke-production.sh
