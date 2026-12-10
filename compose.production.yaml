@@ -95,6 +95,10 @@ services:
       WEB_PORT: "8000"
       WEB_WORKERS: ${WEB_WORKERS:-1}
       WEB_TRUSTED_PROXIES: ${PROXY_IPV4:-172.30.62.2}
+      REMOTE_MCP_ORIGIN: ${REMOTE_MCP_ORIGIN:-}
+      REMOTE_MCP_CLIENT_ID: ${REMOTE_MCP_CLIENT_ID:-}
+      REMOTE_MCP_CLIENT_SECRET: ${REMOTE_MCP_CLIENT_SECRET:-}
+      REMOTE_MCP_REDIRECT_URI: ${REMOTE_MCP_REDIRECT_URI:-}
     healthcheck:
       test: ["CMD", "python", "health_probe.py"]
       interval: 15s
@@ -127,6 +131,7 @@ services:
       PUBLIC_HOSTNAME: ${PUBLIC_HOSTNAME:?Set the public DNS hostname}
       ACME_EMAIL: ${ACME_EMAIL:?Set the ACME contact address}
       SETUP_CLIENT_CIDR: ${SETUP_CLIENT_CIDR:?Set the operator IP or narrow CIDR}
+      REMOTE_MCP_PUBLIC: ${REMOTE_MCP_PUBLIC:-false}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

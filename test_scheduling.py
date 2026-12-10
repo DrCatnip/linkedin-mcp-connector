@@ -106,6 +106,8 @@ class ScheduleMigrationTests(ScheduleDatabaseCase):
         with self.assertRaisesRegex(RuntimeError, "scheduled publishing history exists"):
             command.downgrade(self.config, OLD_REVISION)
         self.assertEqual(self.row(scheduled)["status"], "scheduled")
+        # The Stage 7 downgrade can complete before Stage 5 rejects its own downgrade.
+        command.upgrade(self.config, "head")
         db.initialize_database()
 
     def test_downgrade_empty_scheduling_preserves_immediate_history(self):

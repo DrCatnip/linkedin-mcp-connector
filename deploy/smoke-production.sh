@@ -36,6 +36,9 @@ cat > "$env_file" <<EOF
 PUBLIC_HOSTNAME=publisher.example.test
 ACME_EMAIL=ci@example.test
 SETUP_CLIENT_CIDR=172.30.62.0/28
+REMOTE_MCP_ORIGIN=https://publisher.example.test
+REMOTE_MCP_CLIENT_ID=synthetic-mcp
+REMOTE_MCP_REDIRECT_URI=https://client.example.test/callback
 PUBLISHER_IMAGE=linkedin-publisher:$PUBLISHER_PROJECT
 PG_TLS_DIR=$scratch/db-tls
 PG_ADMIN_PASSWORD_FILE=$scratch/pg-init
@@ -120,16 +123,22 @@ chmod 644 "$scratch/https-ca.crt"
 phase="probing HTTPS, setup access, and PostgreSQL TLS"
 "${compose[@]}" exec -T web python - <<'PY'
 from http.client import HTTPConnection, HTTPSConnection
-from json import loads
+from http.cookies import SimpleCookie
+from json import dumps, loads
+from base64 import urlsafe_b64encode
+import hashlib
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from psycopg import OperationalError
 from saas_db import create_user
 from database import get_connection
 from config import postgres_url
+from werkzeug.security import generate_password_hash
 import psycopg
 
 hostname = "publisher.example.test"
@@ -143,16 +152,21 @@ redirect = plain.getresponse()
 assert redirect.status == 308 and redirect.getheader("Location") == f"https://{hostname}/"
 plain.close()
 
-def request(path, headers=None):
+def exchange(path, headers=None, *, body=None):
     context = ssl.create_default_context(cafile="/tmp/https-smoke-ca.crt")
     conn = HTTPSConnection(hostname, context=context, timeout=5)
     conn._create_connection = lambda *args, **kwargs: socket.create_connection(("caddy", 443), 5)
     try:
-        conn.request("GET", path, headers=headers or {})
+        conn.request("GET" if body is None else "POST", path, body=body, headers=headers or {})
         result = conn.getresponse()
-        return result.status, result.read()
+        return result.status, result.read(), result.headers
     finally:
         conn.close()
+
+
+def request(path, headers=None):
+    status, body, _ = exchange(path, headers)
+    return status, body
 
 status, body = request("/health/live")
 assert status == 200 and loads(body) == {"status": "ok"}
@@ -161,6 +175,12 @@ assert status == 200 and loads(body) == {"status": "ready"}
 assert request("/", {"X-Forwarded-Proto": "http", "Forwarded": "proto=http"})[0] == 200
 assert request("/redirect?code=ci-oauth-query-sentinel&state=synthetic")[0] in (302, 400)
 assert request("/health/live?secret=ci-access-query-sentinel", {"Cookie": "ci-cookie-sentinel"})[0] == 200
+status, body = request("/.well-known/oauth-protected-resource/mcp")
+assert status == 200 and loads(body)["resource"] == f"https://{hostname}/mcp"
+status, body = request("/.well-known/oauth-authorization-server")
+assert status == 200 and loads(body)["code_challenge_methods_supported"] == ["S256"]
+assert request("/mcp")[0] == 401
+assert request("/mcp", {"Origin": "https://unexpected.example.test"})[0] == 403
 
 dsn = postgres_url(required=True).set(drivername="postgresql").render_as_string(hide_password=False)
 with get_connection() as db:
@@ -179,10 +199,86 @@ for overrides in (
     except OperationalError:
         pass
 
-create_user("synthetic-smoke@example.test", "unused-ci-password-hash")
+email = "synthetic-smoke@example.test"
+password = "synthetic-ci-browser-password"
+create_user(email, generate_password_hash(password))
+issuer = f"https://{hostname}"
+resource = issuer + "/mcp"
+verifier = "a" * 48
+callback = "https://client.example.test/callback"
+cookies = SimpleCookie()
+
+
+def browser(path, form=None):
+    headers = {"Cookie": "; ".join(f"{name}={item.value}" for name, item in cookies.items())}
+    if form is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        headers["Referer"] = issuer + path
+    status, body, response_headers = exchange(path, headers, body=urlencode(form) if form else None)
+    for value in response_headers.get_all("Set-Cookie", []):
+        cookies.load(value)
+    return status, body, response_headers
+
+
+def csrf(page):
+    return re.search(rb'name="csrf_token" value="([^"]+)"', page).group(1).decode()
+
+
+code_query = urlencode({
+    "client_id": "synthetic-mcp", "redirect_uri": callback, "resource": resource,
+    "response_type": "code", "scope": "linkedin:read",
+    "state": "ci-mcp-oauth-state-sentinel",
+    "code_challenge_method": "S256",
+    "code_challenge": urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("="),
+})
+status, _, authorization = exchange("/authorize?" + code_query)
+assert status == 302
+consent = urlsplit(authorization["Location"]).path
+assert consent.startswith("/integrations/mcp/consent/")
+assert browser(consent)[0] == 302
+status, body, _ = browser("/login")
+assert status == 200
+status, _, headers = browser("/login", {"csrf_token": csrf(body), "email": email, "password": password})
+assert status == 302 and headers["Location"] == consent
+status, body, _ = browser(consent)
+assert status == 200
+assert browser(consent, {"approve": "yes"})[0] == 400
+status, _, headers = browser(consent, {"approve": "yes", "csrf_token": csrf(body)})
+assert status == 303
+result = parse_qs(urlsplit(headers["Location"]).query)
+assert result["iss"] == [issuer] and result["state"] == ["ci-mcp-oauth-state-sentinel"]
+form = urlencode({
+    "grant_type": "authorization_code", "client_id": "synthetic-mcp", "redirect_uri": callback,
+    "resource": resource, "code_verifier": verifier, "code": result["code"][0],
+})
+form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+status, body, _ = exchange("/token", form_headers, body=form)
+assert status == 200
+access_token = loads(body)["access_token"]
+assert exchange("/token", form_headers, body=form)[0] == 400
+headers = {
+    "Authorization": f"Bearer {access_token}", "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25",
+}
+
+
+def rpc(method, params):
+    return exchange("/mcp", headers, body=dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+
+
+status, body, _ = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                     "clientInfo": {"name": "synthetic-ci", "version": "1"}})
+assert status == 200 and loads(body)["result"]["serverInfo"]["name"] == "LinkedIn Connector"
+status, body, _ = rpc("tools/call", {"name": "preview_linkedin_post", "arguments": {"text": "Synthetic preview"}})
+assert status == 200 and loads(body)["result"]["structuredContent"]["status"] == "preview"
+status, body, _ = browser("/integrations/mcp")
+assert status == 200
+assert browser("/integrations/mcp", {"csrf_token": csrf(body)})[0] == 303
+assert rpc("tools/list", {})[0] == 401
+print("Authenticated production MCP initialization, tool execution, code replay and revocation passed.")
 PY
 
-phase="probing direct Gunicorn forwarding"
+phase="probing direct web forwarding"
 "${compose[@]}" exec -T worker python - <<'PY'
 from http.client import HTTPConnection
 from json import loads
@@ -195,7 +291,7 @@ conn.close()
 PY
 
 phase="checking service logs for test sentinels"
-if "${compose[@]}" logs --no-color caddy web | grep -E 'ci-(oauth-query|access-query|cookie)-sentinel'; then
+if "${compose[@]}" logs --no-color caddy web | grep -E 'ci-(oauth-query|access-query|cookie|mcp-oauth-state)-sentinel'; then
     printf '%s\n' 'Sensitive sentinel reached service logs.' >&2
     exit 1
 fi
@@ -210,7 +306,14 @@ phase="verifying graceful service shutdown"
 "${compose[@]}" stop -t 30 caddy worker web
 for service in caddy worker web; do
     container=$("${compose[@]}" ps --all --quiet "$service")
-    [[ $(docker inspect "$container" --format '{{.State.Status}} {{.State.ExitCode}}') == "exited 0" ]]
+    state=$(docker inspect "$container" --format '{{.State.Status}} {{.State.ExitCode}}')
+    if [[ $service == web ]]; then
+        # Uvicorn re-raises the shutdown signal after the ASGI lifespan closes.
+        [[ $state == "exited 0" || $state == "exited 143" ]]
+        "${compose[@]}" logs --no-color web | grep -F 'Application shutdown complete.'
+    else
+        [[ $state == "exited 0" ]]
+    fi
 done
 "${compose[@]}" logs --no-color worker | grep -F '"event": "worker_stopped"'
 printf '%s\n' 'Production HTTPS, isolated networking, database TLS, encrypted restore, and graceful shutdown passed.'

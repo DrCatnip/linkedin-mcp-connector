@@ -23,6 +23,9 @@ BEGIN
     IF (SELECT count(*) FROM public.alembic_version) <> 1
        OR to_regclass('public.users') IS NULL
        OR to_regclass('public.linkedin_connections') IS NULL
+       OR to_regclass('public.mcp_oauth_codes') IS NULL
+       OR to_regclass('public.mcp_access_tokens') IS NULL
+       OR to_regclass('public.mcp_action_approvals') IS NULL
        OR NOT EXISTS (
            SELECT FROM pg_constraint
            WHERE conrelid = 'public.linkedin_posts'::regclass

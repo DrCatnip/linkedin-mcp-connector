@@ -23,7 +23,7 @@ from verify_migration_schema import inspect_migration_target
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
 ALEMBIC_CONFIG = PROJECT_DIRECTORY / "alembic.ini"
 BASELINE_REVISION = "0001_baseline"
-HEAD_REVISION = "0004_scheduled_publishing"
+HEAD_REVISION = "0005_remote_mcp"
 
 
 class MigrationTests(unittest.TestCase):
@@ -71,7 +71,8 @@ class MigrationTests(unittest.TestCase):
             inspector = inspect(engine)
             self.assertEqual(
                 set(inspector.get_table_names()),
-                {"users", "linkedin_connections", "linkedin_posts", "alembic_version"},
+                {"users", "linkedin_connections", "linkedin_posts", "alembic_version",
+                 "mcp_oauth_codes", "mcp_access_tokens", "mcp_action_approvals"},
             )
             self.assertEqual(
                 [

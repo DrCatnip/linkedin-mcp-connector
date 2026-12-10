@@ -175,5 +175,5 @@ jobs:
           test "$(uname -m)" = "$EXPECTED_MACHINE"
           sudo apt-get update
           sudo apt-get install -y age
-      - name: Test isolated production stack, HTTPS, and encrypted restore
+      - name: Test isolated production stack, remote MCP, HTTPS, and encrypted restore
         run: bash deploy/smoke-production.sh

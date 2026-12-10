@@ -12,6 +12,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from stage7_schema import define_stage7_tables
 
 
 class Base(DeclarativeBase):
@@ -128,3 +129,6 @@ class LinkedInPost(Base):
     connection: Mapped[LinkedInConnection | None] = relationship(
         back_populates="posts"
     )
+
+
+define_stage7_tables(Base.metadata)

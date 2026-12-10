@@ -53,7 +53,7 @@ def check_database_readiness():
     try:
         with engine.connect() as connection:
             revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
-            if revision != ["0004_scheduled_publishing"]:
+            if revision != ["0005_remote_mcp"]:
                 raise RuntimeError("SQLite schema is out of date.")
     finally:
         engine.dispose()
@@ -286,9 +286,11 @@ def authorize_post_dispatch(post_id, user_id):
         )
         if cursor.rowcount != 1:
             return None
+        expiry = "EXTRACT(EPOCH FROM account.connected_at)" if is_postgres(connection) else "unixepoch(account.connected_at)"
         return connection.execute(
-            """
-            SELECT account.linkedin_sub, account.encrypted_access_token
+            f"""
+            SELECT account.linkedin_sub, account.encrypted_access_token,
+                   {expiry} + account.expires_in AS expires_at
             FROM linkedin_posts AS post
             JOIN linkedin_connections AS account ON account.id = post.connection_id
             WHERE post.id = ? AND post.user_id = ? AND account.user_id = post.user_id
@@ -355,6 +357,16 @@ def get_posts_for_user(user_id, limit=50, *, include_upcoming=True):
             """,
             (user_id, include_upcoming, limit),
         ).fetchall()
+
+
+def get_post_for_user(user_id, post_id):
+    with get_connection() as connection:
+        return connection.execute(
+            """SELECT id, connection_id, post_text, status, created_at, published_at,
+                      scheduled_at, schedule_timezone, next_attempt_at, attempt_count
+               FROM linkedin_posts WHERE user_id = ? AND id = ?""",
+            (user_id, post_id),
+        ).fetchone()
 
 
 def delete_connection_for_user(connection_id, user_id):

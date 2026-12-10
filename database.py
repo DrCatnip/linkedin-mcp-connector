@@ -13,7 +13,7 @@ from sqlite_database import get_connection as open_sqlite
 
 
 DATABASE_ERRORS = (sqlite3.Error, SQLAlchemyError)
-POSTGRES_REVISION = "0001_pg_stage6"
+POSTGRES_REVISION = "0002_pg_remote_mcp"
 
 
 def postgres_engine(url, *, migration=False):

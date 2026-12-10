@@ -19,6 +19,15 @@
 	}
 }
 
+(publisher_proxy) {
+	reverse_proxy web:8000 {
+		header_up -Forwarded
+		header_up -X-Forwarded-Ssl
+		header_up -X-Forwarded-Protocol
+		header_up -X-Forwarded-Port
+	}
+}
+
 https://{$PUBLIC_HOSTNAME} {
 	log {
 		output stdout
@@ -31,27 +40,30 @@ https://{$PUBLIC_HOSTNAME} {
 			}
 		}
 	}
-	log_skip /redirect
+	@private_logs path /redirect /authorize /token /integrations/mcp /integrations/mcp/*
+	log_skip @private_logs
 
 	header {
 		-Server
 		>Strict-Transport-Security "max-age=31536000"
 		>X-Content-Type-Options "nosniff"
-		>Referrer-Policy "no-referrer"
+		?Referrer-Policy "same-origin"
 		>X-Frame-Options "DENY"
 	}
 
+	@public_mcp {
+		path /mcp /authorize /token /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
+		expression `'{$REMOTE_MCP_PUBLIC:false}' == 'true'`
+	}
+	handle @public_mcp {
+		import publisher_proxy
+	}
 	@outside_setup not remote_ip {$SETUP_CLIENT_CIDR}
 	handle @outside_setup {
 		respond "Access restricted during setup." 403
 	}
 	handle {
-		reverse_proxy web:8000 {
-			header_up -Forwarded
-			header_up -X-Forwarded-Ssl
-			header_up -X-Forwarded-Protocol
-			header_up -X-Forwarded-Port
-		}
+		import publisher_proxy
 	}
 }
 

@@ -148,7 +148,7 @@ def get_scheduled_post(user_id, post_id):
         ).fetchone()
 
 
-def get_upcoming_posts(user_id):
+def get_upcoming_posts(user_id, limit=-1):
     with get_connection() as db:
         return db.execute(
             """
@@ -161,12 +161,17 @@ def get_upcoming_posts(user_id):
             WHERE post.user_id = ? AND post.scheduled_at IS NOT NULL
               AND post.status IN ('scheduled', 'claimed', 'publishing')
             ORDER BY post.next_attempt_at, post.scheduled_at, post.id
+            LIMIT ?
             """,
-            (user_id,),
+            (user_id, None if limit == -1 and is_postgres(db) else limit),
         ).fetchall()
 
 
-def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int) -> bool:
+def schedule_snapshot(post):
+    return [post["connection_id"], post["post_text"], post["scheduled_at"], post["schedule_timezone"]]
+
+
+def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int, *, expected=None) -> bool:
     if schedule.timestamp <= now:
         raise ScheduleError("Choose a publishing time in the future.")
     with get_connection() as db:
@@ -175,8 +180,9 @@ def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int) -> bool:
             (schedule.connection_id, user_id),
         ).fetchone() is None:
             return False
+        condition = "" if expected is None else "AND connection_id = ? AND post_text = ? AND scheduled_at = ? AND schedule_timezone = ?"
         cursor = db.execute(
-            """
+            f"""
             UPDATE linkedin_posts
             SET connection_id = ?, post_text = ?, scheduled_at = ?, next_attempt_at = ?,
                 schedule_timezone = ?, status = 'scheduled', updated_at = ?,
@@ -184,24 +190,27 @@ def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int) -> bool:
             WHERE id = ? AND user_id = ? AND scheduled_at IS NOT NULL
               AND status IN ('scheduled', 'claimed') AND attempt_count = 0
               AND EXISTS (SELECT 1 FROM linkedin_connections WHERE id = ? AND user_id = ?)
+              {condition}
             """,
             (schedule.connection_id, schedule.text, schedule.timestamp, schedule.timestamp,
-             schedule.timezone, now, post_id, user_id, schedule.connection_id, user_id),
+             schedule.timezone, now, post_id, user_id, schedule.connection_id, user_id, *(expected or ())),
         )
         return cursor.rowcount == 1
 
 
-def cancel_scheduled_post(user_id, post_id, now: int) -> bool:
+def cancel_scheduled_post(user_id, post_id, now: int, *, expected=None) -> bool:
     with get_connection() as db:
+        condition = "" if expected is None else "AND connection_id = ? AND post_text = ? AND scheduled_at = ? AND schedule_timezone = ?"
         cursor = db.execute(
-            """
+            f"""
             UPDATE linkedin_posts
             SET status = 'cancelled', next_attempt_at = NULL, updated_at = ?,
                 claim_id = NULL, claim_expires_at = NULL
             WHERE id = ? AND user_id = ? AND scheduled_at IS NOT NULL
               AND status IN ('scheduled', 'claimed') AND attempt_count = 0
+              {condition}
             """,
-            (now, post_id, user_id),
+            (now, post_id, user_id, *(expected or ())),
         )
         return cursor.rowcount == 1
 

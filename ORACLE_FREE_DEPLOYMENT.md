@@ -10,6 +10,10 @@ before provisioning each resource. Billing alerts are soft limits.
 [Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
 · [OCI budgets](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/budgetsoverview.htm)
 
+For an approved Stage 7 rollout, follow [Remote MCP](REMOTE_MCP.md) after
+the base deployment is healthy. Keep public MCP access disabled during
+initial setup and verification.
+
 ## 1. Create the account and VM manually
 
 1. Sign up for Oracle Cloud Free Tier. Choose the home region carefully,

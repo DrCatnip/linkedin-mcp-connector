@@ -7,7 +7,9 @@ from pathlib import Path
 import socket
 import sqlite3
 import sqlite3.dbapi2
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -20,7 +22,9 @@ def reject_network(*args, **kwargs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--postgres", action="store_true", help="Require the disposable PostgreSQL service.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--postgres", action="store_true", help="Require the disposable PostgreSQL service.")
+    mode.add_argument("--demo-mcp", action="store_true", help="Run only the isolated remote MCP demonstration.")
     args = parser.parse_args()
     logging.disable(logging.INFO)
 
@@ -33,6 +37,23 @@ def main():
     with tempfile.TemporaryDirectory(prefix="linkedin-tests-") as directory:
         root = Path(directory).resolve()
         real_connect = sqlite3.dbapi2.connect
+        connect_socket = socket.socket.connect
+        socket_pair = socket.socketpair
+        pair_context = threading.local()
+
+        def guarded_socket_pair(*args, **kwargs):
+            # CPython's Windows asyncio wakeup pair uses a private, freshly bound loopback listener.
+            pair_context.active = sys.platform == "win32"
+            try:
+                return socket_pair(*args, **kwargs)
+            finally:
+                pair_context.active = False
+
+        def guarded_socket_connect(sock, address):
+            if (getattr(pair_context, "active", False) and isinstance(address, tuple)
+                and address[0] in ("127.0.0.1", "::1")):
+                return connect_socket(sock, address)
+            return reject_network()
 
         def guarded_sqlite(database, *args, **kwargs):
             path = os.fsdecode(database)
@@ -64,12 +85,18 @@ def main():
             patch.object(tempfile, "tempdir", str(root)),
             patch("dotenv.load_dotenv", return_value=False),
             patch.object(requests.sessions.Session, "request", side_effect=reject_network),
-            patch.object(socket.socket, "connect", side_effect=reject_network),
+            patch.object(socket, "socketpair", guarded_socket_pair),
+            patch.object(socket.socket, "connect", guarded_socket_connect),
             patch.object(sqlite3, "connect", guarded_sqlite),
             patch.object(sqlite3.dbapi2, "connect", guarded_sqlite),
         ):
             loader = unittest.defaultTestLoader
-            suite = loader.loadTestsFromName("postgres_integration") if args.postgres else loader.discover(".")
+            if args.postgres:
+                suite = loader.loadTestsFromName("postgres_integration")
+            elif args.demo_mcp:
+                suite = loader.loadTestsFromName("test_remote_mcp")
+            else:
+                suite = loader.discover(".")
             result = unittest.TextTestRunner(verbosity=1).run(suite)
             failed, errors, skipped = len(result.failures), len(result.errors), len(result.skipped)
             print(f"Passed {result.testsRun - failed - errors - skipped}, failed {failed}, errors {errors}, skipped {skipped}.")

@@ -9,10 +9,11 @@ RUN pip install --no-cache-dir -r requirements.txt \
 
 COPY alembic.ini config.py database.py db_models.py gunicorn.conf.py health_probe.py \
     linkedin_client.py migration_safety.py operational_health.py publish_worker.py \
-    saas_db.py scheduling.py sqlite_database.py web_app.py wsgi.py ./
+    mcp_store.py remote_oauth.py remote_dashboard.py remote_mcp.py stage7_schema.py \
+    saas_db.py scheduling.py sqlite_database.py web_app.py web_entrypoint.py wsgi.py ./
 COPY migrations/ migrations/
 COPY postgres_migrations/ postgres_migrations/
 USER publisher
 EXPOSE 8000
 STOPSIGNAL SIGTERM
-CMD ["gunicorn", "-c", "gunicorn.conf.py", "wsgi:create_app()"]
+CMD ["python", "web_entrypoint.py"]

@@ -15,6 +15,13 @@ The production PostgreSQL migration chain uses an explicit
 `MIGRATION_DATABASE_URL` and the `alembic -n postgresql` command.
 See [PostgreSQL initialization and deployment](DEPLOYMENT.md).
 
+Stage 7 adds remote MCP OAuth codes, hashed bearer tokens, and browser
+approval records. The current heads are `0005_remote_mcp` on SQLite and
+`0002_pg_remote_mcp` on PostgreSQL. These revisions preserve account
+ownership and post records. Downgrading the Stage 7 revisions drops MCP
+authorization and approval state. See [Remote MCP](REMOTE_MCP.md) for
+configuration and recovery after restoring a backup.
+
 Install the pinned dependencies before using Alembic:
 
 ```powershell

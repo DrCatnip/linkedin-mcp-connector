@@ -22,6 +22,7 @@ from linkedin_client import LinkedInPublishError, LinkedInPublishUncertainError
 import publish_worker as worker
 import saas_db as db
 import scheduling as jobs
+import mcp_store
 from test_web_app import web_app
 
 
@@ -131,6 +132,42 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertEqual(sum(permit is not None for permit in permits), 1)
         self.assertTrue(db.update_post_attempt(post, self.owner, "published", "synthetic-post"))
         self.assertEqual(db.get_posts_for_user(self.owner)[0]["linkedin_post_id"], "synthetic-post")
+
+    def test_remote_mcp_upgrade_preserves_stage6_history(self):
+        command.downgrade(self.config, "0001_pg_stage6")
+        post = db.create_post_attempt(self.owner, self.account, "Earlier checkpoint")
+        command.upgrade(self.config, "head")
+        self.assertEqual(db.get_post_for_user(self.owner, post)["post_text"], "Earlier checkpoint")
+        db.check_database_readiness()
+        self.assertIsNone(db.get_post_for_user(self.other, post))
+
+    def test_mcp_code_and_approval_claims_are_atomic(self):
+        issuer = "https://publisher.example.test"
+        resource = issuer + "/mcp"
+        request_id = mcp_store.begin_authorization(
+            "synthetic-client", "https://client.example.test/callback", "state",
+            "synthetic-challenge", issuer, resource, "linkedin:read linkedin:write",
+        )
+        code, _ = mcp_store.approve_authorization(request_id, self.owner)
+        results = self.concurrently(
+            lambda: mcp_store.exchange_code(code, "synthetic-client", issuer, resource)
+        )
+        tokens = [result[0] for result in results if result is not None]
+        self.assertEqual(len(tokens), 1)
+        submission = str(uuid4())
+        payload = {"connection_id": self.account, "text": "Synthetic"}
+        approval = mcp_store.create_approval(self.owner, tokens[0], submission, "publish", payload)
+        self.assertIsNone(mcp_store.consume_approval(self.other, approval["approval_id"]))
+        results = self.concurrently(lambda: mcp_store.consume_approval(self.owner, approval["approval_id"]))
+        self.assertEqual(sum(result is not None for result in results), 1)
+        mcp_store.revoke_grants(self.owner, issuer, resource)
+        self.assertIsNone(mcp_store.load_token(tokens[0], "synthetic-client", issuer, resource))
+        mcp_store.begin_authorization("synthetic-client", "https://client.example.test/callback",
+                                      None, "synthetic-challenge", issuer, resource, "linkedin:read")
+        with db.get_connection() as connection:
+            row = connection.execute("SELECT payload FROM mcp_action_approvals WHERE approval_id = ?",
+                                     (approval["approval_id"],)).fetchone()
+        self.assertIsNone(row["payload"])
 
     def test_scheduling_deduplicates_and_workers_claim_once(self):
         submission = str(uuid4())

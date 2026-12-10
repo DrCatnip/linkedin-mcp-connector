@@ -3,6 +3,9 @@
 ## Architecture
 
 Run Gunicorn and the publishing worker as separate processes from the same image.
+
+For Stage 7, [Remote MCP](REMOTE_MCP.md) documents the optional Uvicorn
+entry point, OAuth configuration, rollout, and required database migration.
 Both use PostgreSQL and the same token-encryption key. The web service also needs
 the Flask session secret and LinkedIn OAuth client configuration. A TLS reverse
 proxy serves public HTTPS and forwards requests to Gunicorn on a private network.

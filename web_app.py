@@ -29,6 +29,7 @@ from werkzeug.security import (
 from config import load_config
 from database import DATABASE_ERRORS
 from operational_health import log_event
+from remote_dashboard import register_dashboard as register_remote_dashboard
 from saas_db import (
     authorize_post_dispatch,
     check_database_readiness,
@@ -331,10 +332,13 @@ def login():
         if user and check_password_hash(
             user["password_hash"], password
         ):
+            return_path = session.get("mcp_login_path")
             session.clear()
             session.permanent = True
             session["user_id"] = user["id"]
 
+            if return_path and return_path.startswith("/integrations/mcp/"):
+                return redirect(return_path)
             return redirect(url_for("dashboard"))
 
         error = "Email or password is incorrect."
@@ -529,6 +533,7 @@ def dashboard():
         <h1>Your dashboard</h1>
         <p>Logged in as <strong>{escape(user['email'])}</strong></p>
         {messages_html}
+        {'<p><a href="/integrations/mcp">Manage ChatGPT and MCP access</a></p>' if app.config.get("REMOTE_MCP") else ""}
 
         <a class="button" href="/connect/linkedin">
             Connect LinkedIn
@@ -600,6 +605,9 @@ def finish_publish(post_id, user_id, status, message, linkedin_post_id=None):
 
 
 def send_immediate_post(linked_account, post_text):
+    expires_at = linked_account["expires_at"]
+    if expires_at is not None and expires_at <= time():
+        return "failed", "The LinkedIn connection expired. Reconnect your account.", None
     try:
         access_token = decrypt_access_token(linked_account["encrypted_access_token"])
     except InvalidToken:
@@ -670,9 +678,14 @@ def publish_post():
         flash("Open the dashboard and confirm the post again.", "error")
         return redirect(url_for("dashboard"))
 
+    return execute_immediate_publish(user_id, connection_id, post_text, str(submission_id))
+
+
+def execute_immediate_publish(user_id, connection_id, post_text, submission_id):
+    """Run the same durable dispatch workflow after dashboard or MCP approval."""
     try:
         attempt, created = get_or_create_post_submission(
-            user_id, connection_id, post_text, str(submission_id)
+            user_id, connection_id, post_text, submission_id
         )
     except DATABASE_ERRORS:
         log_event(app.logger, logging.ERROR, "immediate_reservation_failed")
@@ -1064,6 +1077,9 @@ def disconnect(connection_id):
     )
 
     return redirect(url_for("dashboard"))
+
+
+register_remote_dashboard(app, current_user, page, csrf_field, execute_immediate_publish)
 
 
 if __name__ == "__main__":
