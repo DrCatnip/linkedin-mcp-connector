@@ -27,7 +27,10 @@ from werkzeug.security import (
 )
 
 from config import load_config
+import billing
+from billing_dashboard import register_billing
 from database import DATABASE_ERRORS
+from entitlements import LimitReached
 from operational_health import log_event
 from remote_dashboard import register_dashboard as register_remote_dashboard
 from saas_db import (
@@ -251,7 +254,7 @@ def home():
         <p>AI-assisted social publishing, starting with LinkedIn.</p>
         <a class="button" href="/signup">Create account</a>
         <a class="button secondary" href="/login">Log in</a>
-        <p class="muted">Local development prototype</p>
+        <p><a href="/pricing">Compare plans</a></p>
     """
 
     return page("Home", content)
@@ -294,6 +297,7 @@ def signup():
 
     content = f"""
         <h1>Create your account</h1>
+        <p>Start on the Free plan without payment details.</p>
         <p>{escape(error)}</p>
 
         <form method="POST">
@@ -503,6 +507,7 @@ def dashboard():
         f'{escape(message)}</div>'
         for category, message in get_flashed_messages(with_categories=True)
     )
+    usage = billing.summary(user["id"])
 
     history_html = ""
     for post in get_posts_for_user(user["id"], include_upcoming=False):
@@ -533,6 +538,8 @@ def dashboard():
         <h1>Your dashboard</h1>
         <p>Logged in as <strong>{escape(user['email'])}</strong></p>
         {messages_html}
+        <p>{escape(usage["plan"].title())} plan · {usage["posts_remaining"]} posts remaining.
+           <a href="/billing">Billing and usage</a> · <a href="/pricing">Compare plans</a></p>
         {'<p><a href="/integrations/mcp">Manage ChatGPT and MCP access</a></p>' if app.config.get("REMOTE_MCP") else ""}
 
         <a class="button" href="/connect/linkedin">
@@ -722,6 +729,8 @@ def execute_immediate_publish(user_id, connection_id, post_text, submission_id):
 
     try:
         linked_account = authorize_post_dispatch(post_id, user_id)
+    except LimitReached as error:
+        return finish_publish(post_id, user_id, "failed", str(error))
     except DATABASE_ERRORS:
         return finish_publish(
             post_id, user_id, "failed",
@@ -874,7 +883,7 @@ def new_schedule():
         _, created = create_scheduled_post(
             user["id"], request.form.get("submission_id", ""), schedule_from_form(), int(time())
         )
-    except ScheduleError as error:
+    except (ScheduleError, LimitReached) as error:
         return schedule_form(connections, request.form, error=str(error)), 400
     except DATABASE_ERRORS:
         return schedule_form(connections, request.form, error="The schedule could not be saved. Try again."), 503
@@ -887,7 +896,7 @@ def edit_schedule(post_id):
     user = current_user()
     if not user:
         return redirect(url_for("login"))
-    post = get_scheduled_post(user["id"], post_id) if post_id < 2**63 else None
+    post = get_scheduled_post(user["id"], post_id, visible_only=True) if post_id < 2**63 else None
     if post is None or not schedule_is_editable(post):
         flash("This schedule is unavailable for editing.", "warning")
         return redirect(url_for("dashboard"))
@@ -905,7 +914,7 @@ def edit_schedule(post_id):
 
     try:
         changed = edit_scheduled_post(user["id"], post_id, schedule_from_form(), int(time()))
-    except ScheduleError as error:
+    except (ScheduleError, LimitReached) as error:
         return schedule_form(connections, request.form, editing=True, error=str(error)), 400
     except DATABASE_ERRORS:
         return schedule_form(
@@ -1050,6 +1059,9 @@ def linkedin_callback():
 
         return redirect(url_for("dashboard"))
 
+    except LimitReached as error:
+        flash(str(error), "warning")
+        return redirect(url_for("dashboard"))
     except requests.RequestException:
         log_event(app.logger, logging.ERROR, "linkedin_oauth_transport_failed")
         return "Could not contact LinkedIn. Please try again.", 502
@@ -1080,6 +1092,7 @@ def disconnect(connection_id):
 
 
 register_remote_dashboard(app, current_user, page, csrf_field, execute_immediate_publish)
+register_billing(app, csrf, current_user, page, csrf_field)
 
 
 if __name__ == "__main__":

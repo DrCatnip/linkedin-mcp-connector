@@ -9,7 +9,8 @@ from flask import abort, make_response, redirect, request, session, url_for
 
 import mcp_store as store
 from database import DATABASE_ERRORS
-from remote_oauth import OPAQUE
+from entitlements import LimitReached
+from remote_oauth import OPAQUE, mcp_is_enabled
 from saas_db import get_linkedin_connection_for_user
 from scheduling import (
     Schedule, ScheduleError, cancel_scheduled_post, create_scheduled_post,
@@ -81,6 +82,8 @@ def register_dashboard(app, current_user, page, csrf_field, publish):
         user = current_user()
         if not user:
             return sign_in()
+        if not mcp_is_enabled(user["id"]):
+            abort(403)
         if request.method == "POST":
             if request.form.get("approve") != "yes":
                 abort(400)
@@ -107,6 +110,8 @@ def register_dashboard(app, current_user, page, csrf_field, publish):
         if not user:
             return sign_in()
         user_id = user["id"]
+        if not mcp_is_enabled(user_id):
+            abort(403)
         approval_id = str(approval_id)
         if request.method == "GET":
             entry = store.get_approval(user_id, approval_id)
@@ -150,7 +155,7 @@ def register_dashboard(app, current_user, page, csrf_field, publish):
                     changed = edit_scheduled_post(
                         user_id, payload["post_id"], schedule, timestamp, expected=payload["expected"]
                     )
-        except ScheduleError as error:
+        except (ScheduleError, LimitReached) as error:
             return make_response(page("Action unavailable", f"<h1>Action unavailable</h1><p>{escape(str(error))}</p>"), 409)
         except DATABASE_ERRORS:
             return make_response(page("Action outcome unavailable",

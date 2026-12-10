@@ -31,6 +31,8 @@ x-runtime: &runtime
   DATABASE_URL: ${DATABASE_URL:?Set the verified publisher_app database URL}
   TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?Set the application Fernet key}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  BILLING_PLANS_JSON: ${BILLING_PLANS_JSON:-}
+  BILLING_MODE: disabled
 
 services:
   db:

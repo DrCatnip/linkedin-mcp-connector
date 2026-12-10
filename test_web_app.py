@@ -546,6 +546,7 @@ class PublishingDashboardTests(unittest.TestCase):
         self.assertEqual(len(saas_db.get_posts_for_user(self.first_user_id)), 1)
 
     def test_submission_id_rejects_conflicting_text_or_account(self):
+        self.enterContext(patch.dict(os.environ, {"BILLING_PLANS_JSON": '{"free":{"accounts":2}}'}))
         other_connection = self.add_connection(self.first_user_id, "other-member", "other-token")
         csrf_token = self.login_as(self.first_user_id)
         form = self.post_data(csrf_token, self.first_connection_id)

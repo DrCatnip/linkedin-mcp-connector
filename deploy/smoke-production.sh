@@ -271,6 +271,9 @@ status, body, _ = rpc("initialize", {"protocolVersion": "2025-11-25", "capabilit
 assert status == 200 and loads(body)["result"]["serverInfo"]["name"] == "LinkedIn Connector"
 status, body, _ = rpc("tools/call", {"name": "preview_linkedin_post", "arguments": {"text": "Synthetic preview"}})
 assert status == 200 and loads(body)["result"]["structuredContent"]["status"] == "preview"
+status, body, _ = rpc("tools/call", {"name": "get_subscription_status", "arguments": {}})
+assert status == 200 and loads(body)["result"]["structuredContent"]["plan"] == "free"
+assert exchange("/billing/webhooks/razorpay", form_headers, body="synthetic")[0] == 404
 status, body, _ = browser("/integrations/mcp")
 assert status == 200
 assert browser("/integrations/mcp", {"csrf_token": csrf(body)})[0] == 303
@@ -298,9 +301,27 @@ fi
 
 # Exercise the operator backup and restore commands, including age decryption.
 phase="creating the encrypted backup and testing restore"
+"${compose[@]}" exec -T --user postgres db psql -X -w -v ON_ERROR_STOP=1 -U postgres -d publisher <<'SQL'
+BEGIN;
+INSERT INTO public.billing_subscriptions
+    (id, user_id, plan, state, open_slot, provider_plan, merchant_id, amount_minor, currency,
+     plan_terms, created_at, paid_until, last_event_at, cancel_requested)
+SELECT 'synthetic-backup', id, 'pro', 'active', 1, 'plan_Synthetic', 'acc_Synthetic', 29900, 'INR',
+       '{"posts":100}', 1, 2, 1, 0 FROM public.users;
+INSERT INTO public.billing_payments VALUES ('pay_SyntheticBackup', 'synthetic-backup', 29900, 'INR', 1, 2);
+INSERT INTO public.billing_webhook_events VALUES ('synthetic-backup', 'synthetic', 'subscription.charged', 'payment_recorded', 1);
+WITH fixture AS (
+    INSERT INTO public.linkedin_posts (user_id, post_text, status)
+    SELECT id, 'Synthetic restored history', 'published' FROM public.users RETURNING id, user_id
+)
+INSERT INTO public.publishing_usage (post_id, user_id, period_start) SELECT id, user_id, 0 FROM fixture;
+COMMIT;
+SQL
 archive=$(bash "$root/deploy/ops.sh" "$env_file" backup "$scratch/backups" "$recipient")
 bash "$root/deploy/ops.sh" "$env_file" restore-test "$archive" "$scratch/backup.agekey" |
-    grep -F 'Restored user rows: 1'
+    tee "$scratch/restore-results.txt"
+grep -Fx 'Restored user rows: 1' "$scratch/restore-results.txt"
+grep -Fx 'Restored billing rows: 1/1/1/1' "$scratch/restore-results.txt"
 
 phase="verifying graceful service shutdown"
 "${compose[@]}" stop -t 30 caddy worker web

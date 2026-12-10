@@ -13,6 +13,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from stage7_schema import define_stage7_tables
+from stage8_schema import define_billing_tables
 
 
 class Base(DeclarativeBase):
@@ -132,3 +133,4 @@ class LinkedInPost(Base):
 
 
 define_stage7_tables(Base.metadata)
+define_billing_tables(Base.metadata)

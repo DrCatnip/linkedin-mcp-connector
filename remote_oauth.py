@@ -10,6 +10,8 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 
 import mcp_store as store
+import entitlements
+from saas_db import get_connection
 
 READ = "linkedin:read"
 WRITE = "linkedin:write"
@@ -146,6 +148,8 @@ class OAuthProvider:
         )
         if row is None:
             return None
+        if not await to_thread.run_sync(mcp_is_enabled, row["user_id"]):
+            return None
         return AccessToken(
             token=token, client_id=settings.client_id, subject=str(row["user_id"]),
             resource=settings.resource, claims={"iss": settings.issuer},
@@ -160,3 +164,9 @@ class OAuthProvider:
 
     async def revoke_token(self, token):
         raise NotImplementedError
+
+
+def mcp_is_enabled(user_id):
+    with get_connection() as db:
+        _, plan, _ = entitlements.effective(db, user_id, entitlements.timestamp())
+    return plan.mcp_access

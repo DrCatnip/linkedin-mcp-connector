@@ -26,6 +26,10 @@ BEGIN
        OR to_regclass('public.mcp_oauth_codes') IS NULL
        OR to_regclass('public.mcp_access_tokens') IS NULL
        OR to_regclass('public.mcp_action_approvals') IS NULL
+       OR to_regclass('public.billing_subscriptions') IS NULL
+       OR to_regclass('public.billing_payments') IS NULL
+       OR to_regclass('public.billing_webhook_events') IS NULL
+       OR to_regclass('public.publishing_usage') IS NULL
        OR NOT EXISTS (
            SELECT FROM pg_constraint
            WHERE conrelid = 'public.linkedin_posts'::regclass
@@ -38,5 +42,9 @@ BEGIN
 END
 $check$;
 SELECT 'Restored user rows: ' || count(*) FROM public.users;
+SELECT 'Restored billing rows: ' || (SELECT count(*) FROM public.billing_subscriptions)
+    || '/' || (SELECT count(*) FROM public.billing_payments)
+    || '/' || (SELECT count(*) FROM public.billing_webhook_events)
+    || '/' || (SELECT count(*) FROM public.publishing_usage);
 SQL
 printf '%s\n' 'Disposable restore finished; publisher schema and ownership constraint verified.'

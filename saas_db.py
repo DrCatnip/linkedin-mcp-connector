@@ -5,6 +5,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
+import entitlements
 
 from config import postgres_url, resolve_database_path
 from database import (
@@ -53,7 +54,7 @@ def check_database_readiness():
     try:
         with engine.connect() as connection:
             revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
-            if revision != ["0005_remote_mcp"]:
+            if revision != ["0006_billing"]:
                 raise RuntimeError("SQLite schema is out of date.")
     finally:
         engine.dispose()
@@ -150,6 +151,11 @@ def save_connection(
     ).decode()
 
     with get_connection() as connection:
+        entitlements.lock_user(connection, user_id)
+        if connection.execute(
+            "SELECT 1 FROM linkedin_connections WHERE user_id = ? AND linkedin_sub = ?", (user_id, linkedin_sub)
+        ).fetchone() is None:
+            entitlements.check_limit(connection, user_id, entitlements.timestamp(), "accounts")
         connection.execute(
             """
             INSERT INTO linkedin_connections (
@@ -269,6 +275,7 @@ def get_or_create_post_submission(user_id, connection_id, post_text, submission_
 def authorize_post_dispatch(post_id, user_id):
     """Commit the authorization before returning the current credentials."""
     with get_connection() as connection:
+        entitlements.lock_user(connection, user_id)
         if is_postgres(connection) and lock_dispatch_account(connection, post_id) is None:
             return None
         cursor = connection.execute(
@@ -286,6 +293,11 @@ def authorize_post_dispatch(post_id, user_id):
         )
         if cursor.rowcount != 1:
             return None
+        account = connection.execute("SELECT connection_id FROM linkedin_posts WHERE id = ? AND user_id = ?",
+                                     (post_id, user_id)).fetchone()
+        now = entitlements.timestamp()
+        entitlements.check_account(connection, user_id, account["connection_id"], now)
+        entitlements.reserve(connection, user_id, post_id, now)
         expiry = "EXTRACT(EPOCH FROM account.connected_at)" if is_postgres(connection) else "unixepoch(account.connected_at)"
         return connection.execute(
             f"""
@@ -318,7 +330,8 @@ def update_post_attempt(
                     WHEN ? = 'published' THEN COALESCE(published_at, CURRENT_TIMESTAMP)
                     ELSE NULL
                 END
-            WHERE id = ? AND user_id = ?
+            WHERE id = ? AND user_id = ? AND scheduled_at IS NULL
+              AND (status = 'publishing' OR (status = 'pending_dispatch' AND ? = 'failed'))
             """,
             (
                 status,
@@ -327,15 +340,25 @@ def update_post_attempt(
                 status,
                 post_id,
                 user_id,
+                status,
             ),
         )
-        return cursor.rowcount == 1
+        if cursor.rowcount == 1 and status == "failed":
+            entitlements.release(connection, post_id)
+        if cursor.rowcount == 1:
+            return True
+        existing = connection.execute(
+            "SELECT status FROM linkedin_posts WHERE id = ? AND user_id = ? AND scheduled_at IS NULL",
+            (post_id, user_id),
+        ).fetchone()
+        return existing is not None and existing["status"] == status
 
 
 def get_posts_for_user(user_id, limit=50, *, include_upcoming=True):
     with get_connection() as connection:
+        policy, args = entitlements.history_filter(connection, user_id, entitlements.timestamp())
         return connection.execute(
-            """
+            f"""
             SELECT
                 id,
                 connection_id,
@@ -352,20 +375,22 @@ def get_posts_for_user(user_id, limit=50, *, include_upcoming=True):
             FROM linkedin_posts
             WHERE user_id = ?
               AND (? OR scheduled_at IS NULL OR status NOT IN ('scheduled', 'claimed', 'publishing'))
+              {policy}
             ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,
-            (user_id, include_upcoming, limit),
+            (user_id, include_upcoming, *args, limit),
         ).fetchall()
 
 
 def get_post_for_user(user_id, post_id):
     with get_connection() as connection:
+        policy, args = entitlements.history_filter(connection, user_id, entitlements.timestamp())
         return connection.execute(
-            """SELECT id, connection_id, post_text, status, created_at, published_at,
+            f"""SELECT id, connection_id, post_text, status, created_at, published_at,
                       scheduled_at, schedule_timezone, next_attempt_at, attempt_count
-               FROM linkedin_posts WHERE user_id = ? AND id = ?""",
-            (user_id, post_id),
+               FROM linkedin_posts WHERE user_id = ? AND id = ? {policy}""",
+            (user_id, post_id, *args),
         ).fetchone()
 
 

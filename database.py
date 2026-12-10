@@ -13,7 +13,7 @@ from sqlite_database import get_connection as open_sqlite
 
 
 DATABASE_ERRORS = (sqlite3.Error, SQLAlchemyError)
-POSTGRES_REVISION = "0002_pg_remote_mcp"
+POSTGRES_REVISION = "0003_pg_billing"
 
 
 def postgres_engine(url, *, migration=False):
@@ -92,6 +92,10 @@ def assert_postgres_ready(connection):
         WHERE conrelid = 'public.linkedin_posts'::regclass
           AND conname = 'fk_posts_owned_connection'
           AND contype = 'f' AND confdeltype = 'n' AND convalidated
+          AND to_regclass('public.billing_subscriptions') IS NOT NULL
+          AND to_regclass('public.billing_payments') IS NOT NULL
+          AND to_regclass('public.billing_webhook_events') IS NOT NULL
+          AND to_regclass('public.publishing_usage') IS NOT NULL
         """
     ).fetchone()
     if (

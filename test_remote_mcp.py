@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -126,7 +127,8 @@ class RemoteMCPTests(unittest.TestCase):
         self.assertIn("serverInfo", init.json()["result"])
         self.assertNotIn("mcp-session-id", init.headers)
         tools = self.rpc("tools/list", token).json()["result"]["tools"]
-        self.assertEqual(len(tools), 10)
+        self.assertEqual(len(tools), 11)
+        self.assertIn("get_subscription_status", {tool["name"] for tool in tools})
         self.assertTrue(next(t for t in tools if t["name"] == "preview_linkedin_post")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "publish_linkedin_post")["annotations"]["openWorldHint"])
         self.assertEqual(self.tool(token, "preview_linkedin_post", {"text": "synthetic"})["status"], "preview")
@@ -226,6 +228,19 @@ class RemoteMCPTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/list", token, **{"Mcp-Session-Id": "borrowed"}).status_code, 400)
         self.assertEqual(self.rpc("tools/list", token, Origin="https://unexpected.example.test").status_code, 403)
 
+    def test_old_free_history_unavailable_through_status_and_browser_schedule(self):
+        token = self.token()
+        post = db.create_post_attempt(self.owner, self.connection, "Private older history")
+        with db.get_connection() as conn:
+            conn.execute("""UPDATE linkedin_posts SET status = 'failed', scheduled_at = 100,
+                created_at = '2000-01-01 00:00:00', updated_at = 100 WHERE id = ?""", (post,))
+        self.assertIsNone(web_app.get_scheduled_post(self.owner, post, visible_only=True))
+        self.assertEqual(self.tool(token, "get_post_status", {"post_id": post})["status"], "unavailable")
+        self.assertEqual(self.tool(token, "get_post_history")["posts"], [])
+        response = self.browser.get(f"/schedule/{post}/edit", follow_redirects=False)
+        self.assertEqual(response.status_code, 302)
+        self.assertNotIn("Private older history", response.text)
+
     def test_confirmation_publishes_approved_text_once(self):
         token = self.token()
         args = {"connection_id": self.connection, "text": "Exact synthetic text", "submission_id": str(uuid4())}
@@ -308,3 +323,73 @@ class RemoteMCPTests(unittest.TestCase):
         with patch.object(web_app, "publish_text_post_for_member") as send:
             self.assertEqual(self.confirm(expired).status_code, 302)
             send.assert_not_called()
+
+    def test_commercial_demo_shared_limit_verified_upgrade_and_cancellation(self):
+        import billing
+        from payment_provider import RazorpayTest, configured_provider
+        from test_billing import PROVIDER_ENV, signed_event
+
+        self.enterContext(patch.dict(os.environ, {**PROVIDER_ENV, "BILLING_PLANS_JSON": '{"free":{"posts":1}}'}))
+        token = self.token()
+        self.assertEqual(self.tool(token, "get_subscription_status")["plan"], "free")
+        self.assertIn(b"1 remaining", self.browser.get("/billing").content)
+        approval = self.approval(token, "publish_linkedin_post", connection_id=self.connection, text="MCP text")
+        dashboard = self.browser.get("/dashboard")
+        form = {
+            "csrf_token": self.csrf(self.browser, "/dashboard"), "connection_id": self.connection,
+            "submission_id": re.search(r'name="submission_id" value="([^"]+)"', dashboard.text)[1],
+            "text": "Dashboard text", "confirm_publish": "yes",
+        }
+        approval_form = {"csrf_token": self.csrf(self.browser, approval), "approve": "yes"}
+
+        def submit(path, data):
+            client = TestClient(self.app, base_url=SETTINGS.issuer, follow_redirects=False,
+                                cookies=self.browser.cookies)
+            return client.post(path, data=data)
+
+        with patch.object(web_app, "publish_text_post_for_member", return_value="mocked-post") as send:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                web = pool.submit(submit, "/publish", form)
+                mcp = pool.submit(submit, approval, approval_form)
+                self.assertEqual((web.result().status_code, mcp.result().status_code), (302, 302))
+            send.assert_called_once()
+        self.assertEqual(self.tool(token, "get_subscription_status")["posts_remaining"], 0)
+        refused = self.tool(token, "publish_linkedin_post", {
+            "connection_id": self.connection, "text": "Over allowance", "submission_id": str(uuid4()),
+        })
+        self.assertEqual(refused["status"], "limit_reached")
+        self.assertEqual(refused["usage"]["upgrade_url"], SETTINGS.issuer + "/pricing")
+        self.assertIn(b"0 remaining", self.browser.get("/billing").content)
+
+        csrf = self.csrf(self.browser, "/pricing")
+        with patch.object(RazorpayTest, "create_checkout",
+                          return_value=("sub_Synthetic", "https://rzp.io/rzp/Synthetic")) as create:
+            result = self.browser.post("/billing/checkout", data={"csrf_token": csrf, "plan": "pro"})
+            self.assertEqual(result.headers["location"], "https://rzp.io/rzp/Synthetic")
+            reference = create.call_args.args[3]
+        self.assertEqual(self.tool(token, "get_subscription_status")["plan"], "free")
+        provider = configured_provider()
+        raw, signature, entity = signed_event(provider, reference)
+        headers = {"X-Razorpay-Signature": signature, "X-Razorpay-Event-Id": "synthetic-demo"}
+        with patch.object(RazorpayTest, "get_subscription", return_value=entity):
+            for _ in range(2):
+                response = self.client.post("/billing/webhooks/razorpay", content=raw, headers=headers)
+                self.assertEqual(response.status_code, 204, response.text)
+        self.assertEqual(self.tool(token, "get_subscription_status")["posts_remaining"], 99)
+        self.assertEqual(len(billing.billing_details(self.owner)[2]), 1)
+        with patch.object(RazorpayTest, "cancel", return_value=entity):
+            csrf = self.csrf(self.browser, "/billing")
+            self.assertEqual(self.browser.post("/billing/cancel", data={"csrf_token": csrf}).status_code, 303)
+        self.assertEqual(self.tool(token, "get_subscription_status")["plan"], "pro")
+        with patch("entitlements.timestamp", return_value=entity["current_end"]):
+            self.assertEqual(self.tool(token, "get_subscription_status")["plan"], "free")
+
+    def test_plan_can_disable_mcp_and_pending_browser_approval(self):
+        token = self.token()
+        action = self.approval(token, "publish_linkedin_post", connection_id=self.connection, text="Pending")
+        csrf = self.csrf(self.browser, action)
+        with patch.dict(os.environ, {"BILLING_PLANS_JSON": '{"free":{"mcp_access":false}}'}):
+            self.assertEqual(self.rpc("tools/list", token).status_code, 401)
+            with patch.object(web_app, "publish_text_post_for_member") as send:
+                self.assertEqual(self.browser.post(action, data={"csrf_token": csrf, "approve": "yes"}).status_code, 403)
+                send.assert_not_called()

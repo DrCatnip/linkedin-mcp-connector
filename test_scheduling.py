@@ -67,6 +67,17 @@ class ScheduleDatabaseCase(unittest.TestCase):
 class ScheduleMigrationTests(ScheduleDatabaseCase):
     revision = OLD_REVISION
 
+    def connection_for(self, user, expires_in=None):
+        # Seed the historical schema without calling runtime code from a later revision.
+        encrypted = db.get_cipher().encrypt(b"synthetic-token").decode()
+        with db.get_connection() as connection:
+            return connection.execute(
+                """INSERT INTO linkedin_connections
+                   (user_id, linkedin_sub, name, encrypted_access_token, expires_in)
+                   VALUES (?, 'test-member', 'Test member', ?, ?) RETURNING id""",
+                (user, encrypted, expires_in),
+            ).fetchone()["id"]
+
     def test_upgrade_preserves_immediate_history_and_ownership_triggers(self):
         submission = str(uuid4())
         with db.get_connection() as connection:

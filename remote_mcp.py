@@ -22,10 +22,12 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
 import mcp_store as store
+import billing
+import entitlements
 from database import DATABASE_ERRORS
 from linkedin_client import MAX_POST_LENGTH, validate_post_text
 from remote_oauth import READ, SCOPES, VERIFIER, WRITE, OAuthProvider, RemoteSettings
-from saas_db import get_connections_for_user, get_post_for_user, get_posts_for_user
+from saas_db import get_connection, get_connections_for_user, get_post_for_user, get_posts_for_user
 from scheduling import ScheduleError, get_scheduled_post, get_upcoming_posts, parse_schedule, schedule_snapshot
 
 Identifier = Annotated[int, Field(gt=0, lt=2**63)]
@@ -104,10 +106,16 @@ def add_tools(server, settings):
         except ValueError:
             return {"status": "invalid_submission", "message": "Use a new UUIDv4 for each intended action."}
         try:
-            payload = await to_thread.run_sync(payload_factory, int(token.subject))
+            owner = int(token.subject)
+            payload = await to_thread.run_sync(payload_factory, owner)
+            if action in ("publish", "schedule"):
+                await to_thread.run_sync(check_proposal, owner, str(identifier), action, payload["connection_id"])
             row = await to_thread.run_sync(
                 store.create_approval, int(token.subject), token.token, str(identifier), action, payload
             )
+        except entitlements.LimitReached as error:
+            usage = {**error.usage, "upgrade_url": settings.issuer + "/pricing"}
+            return {"status": "limit_reached", "limit": error.kind, "usage": usage}
         except (ScheduleError, ValueError) as error:
             return {"status": "invalid_action", "message": str(error)}
         except DATABASE_ERRORS:
@@ -124,6 +132,15 @@ def add_tools(server, settings):
             "message": "Open the dashboard link and approve the displayed action.",
         }
 
+    def check_proposal(owner, submission, action, connection_id):
+        with get_connection() as db:
+            if db.execute("SELECT 1 FROM mcp_action_approvals WHERE user_id = ? AND submission_id = ?",
+                          (owner, submission)).fetchone() is not None:
+                return
+            now = entitlements.timestamp()
+            entitlements.check_account(db, owner, connection_id, now)
+            entitlements.check_limit(db, owner, now, "posts" if action == "publish" else "pending")
+
     def ensure_account(owner, connection_id):
         if not any(row["id"] == connection_id for row in get_connections_for_user(owner)):
             raise ScheduleError("That LinkedIn account is unavailable.")
@@ -136,7 +153,7 @@ def add_tools(server, settings):
         return asdict(schedule)
 
     def editable(owner, post_id):
-        post = get_scheduled_post(owner, post_id)
+        post = get_scheduled_post(owner, post_id, visible_only=True)
         if (post is None or post["connection_id"] is None or post["attempt_count"] != 0
             or post["status"] not in ("scheduled", "claimed")):
             raise ScheduleError("The scheduled post is unavailable.")
@@ -223,6 +240,12 @@ def add_tools(server, settings):
     def get_dashboard_url() -> dict[str, Any]:
         """Return the dashboard URL for account management and publishing history."""
         return {"dashboard_url": settings.issuer + "/dashboard"}
+
+    @server.tool(structured_output=True, annotations=read_hints, meta=meta([READ]))
+    async def get_subscription_status() -> dict[str, Any]:
+        """Return your plan, usage, limits, reset time, and the application's pricing link."""
+        usage = await read_data(billing.summary, user_id())
+        return {**usage, "upgrade_url": settings.issuer + "/pricing"} if usage is not None else {"status": "temporarily_unavailable"}
 
 
 class ProtocolBoundary:

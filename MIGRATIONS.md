@@ -15,9 +15,15 @@ The production PostgreSQL migration chain uses an explicit
 `MIGRATION_DATABASE_URL` and the `alembic -n postgresql` command.
 See [PostgreSQL initialization and deployment](DEPLOYMENT.md).
 
-Stage 7 adds remote MCP OAuth codes, hashed bearer tokens, and browser
-approval records. The current heads are `0005_remote_mcp` on SQLite and
-`0002_pg_remote_mcp` on PostgreSQL. These revisions preserve account
+Current heads are `0006_billing` on SQLite and `0003_pg_billing` on
+PostgreSQL. Stage 8 adds checkout, payment, webhook receipt, and publishing
+usage tables while preserving the existing app and MCP records. The Stage 8
+downgrades remove billing and usage state. Production downgrades and downgrades of populated tables require the explicit
+Alembic flag `-x confirm_billing_data_loss=yes` before `downgrade`. Stop writers
+and verify an encrypted backup before using it. See [Billing](BILLING.md).
+
+Stage 7 added remote MCP OAuth codes, hashed bearer tokens, and browser
+approval records in `0005_remote_mcp` and `0002_pg_remote_mcp`. These revisions preserve account
 ownership and post records. Downgrading the Stage 7 revisions drops MCP
 authorization and approval state. See [Remote MCP](REMOTE_MCP.md) for
 configuration and recovery after restoring a backup.

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cryptography.fernet import InvalidToken
 
 from database import is_postgres, lock_dispatch_account
+import entitlements
 from linkedin_client import validate_post_text
 from saas_db import decrypt_access_token, get_connection
 
@@ -104,6 +105,22 @@ def create_scheduled_post(user_id, submission_id, schedule: Schedule, now: int):
         ensure_ascii=False,
     ).encode()).hexdigest()
     with get_connection() as db:
+        entitlements.lock_user(db, user_id)
+        existing = db.execute(
+            "SELECT id, schedule_request_hash FROM linkedin_posts WHERE user_id = ? AND submission_id = ?",
+            (user_id, submission_id),
+        ).fetchone()
+        if existing is not None:
+            if existing["schedule_request_hash"] != fingerprint:
+                raise ScheduleError("This confirmation belongs to another submission. Confirm again.")
+            return existing["id"], False
+        if schedule.timestamp <= now:
+            raise ScheduleError("Choose a publishing time in the future.")
+        if db.execute("SELECT 1 FROM linkedin_connections WHERE id = ? AND user_id = ?",
+                      (schedule.connection_id, user_id)).fetchone() is None:
+            raise ScheduleError("That LinkedIn account is unavailable.")
+        entitlements.check_account(db, user_id, schedule.connection_id, now)
+        entitlements.check_limit(db, user_id, now, "pending")
         cursor = db.execute(
             """
             INSERT INTO linkedin_posts (
@@ -135,16 +152,17 @@ def create_scheduled_post(user_id, submission_id, schedule: Schedule, now: int):
         return existing["id"], cursor.rowcount == 1
 
 
-def get_scheduled_post(user_id, post_id):
+def get_scheduled_post(user_id, post_id, *, visible_only=False):
     with get_connection() as db:
+        policy, args = entitlements.history_filter(db, user_id, entitlements.timestamp()) if visible_only else ("", ())
         return db.execute(
-            """
+            f"""
             SELECT id, connection_id, post_text, status, error_message, scheduled_at,
                    schedule_timezone, next_attempt_at, attempt_count, published_at, linkedin_post_id
             FROM linkedin_posts
-            WHERE id = ? AND user_id = ? AND scheduled_at IS NOT NULL
+            WHERE id = ? AND user_id = ? AND scheduled_at IS NOT NULL {policy}
             """,
-            (post_id, user_id),
+            (post_id, user_id, *args),
         ).fetchone()
 
 
@@ -175,11 +193,14 @@ def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int, *, expec
     if schedule.timestamp <= now:
         raise ScheduleError("Choose a publishing time in the future.")
     with get_connection() as db:
-        if is_postgres(db) and db.execute(
-            "SELECT id FROM linkedin_connections WHERE id = ? AND user_id = ? FOR KEY SHARE",
+        entitlements.lock_user(db, user_id)
+        key_lock = " FOR KEY SHARE" if is_postgres(db) else ""
+        if db.execute(
+            "SELECT id FROM linkedin_connections WHERE id = ? AND user_id = ?" + key_lock,
             (schedule.connection_id, user_id),
         ).fetchone() is None:
             return False
+        entitlements.check_account(db, user_id, schedule.connection_id, now)
         condition = "" if expected is None else "AND connection_id = ? AND post_text = ? AND scheduled_at = ? AND schedule_timezone = ?"
         cursor = db.execute(
             f"""
@@ -200,6 +221,7 @@ def edit_scheduled_post(user_id, post_id, schedule: Schedule, now: int, *, expec
 
 def cancel_scheduled_post(user_id, post_id, now: int, *, expected=None) -> bool:
     with get_connection() as db:
+        entitlements.lock_user(db, user_id)
         condition = "" if expected is None else "AND connection_id = ? AND post_text = ? AND scheduled_at = ? AND schedule_timezone = ?"
         cursor = db.execute(
             f"""
@@ -240,16 +262,19 @@ def authorize_scheduled_dispatch(claim: Claim, clock, dispatch_seconds: int):
     """Check current credentials and commit dispatch authorization before sending."""
     with get_connection() as db:
         postgres = is_postgres(db)
+        owner = db.execute("SELECT user_id FROM linkedin_posts WHERE id = ?", (claim.post_id,)).fetchone()
+        if owner is None:
+            return None
+        user_id = owner["user_id"]
+        entitlements.lock_user(db, user_id)
         if postgres:
             lock_dispatch_account(db, claim.post_id)
-        else:
-            db.execute("BEGIN IMMEDIATE")
         now = clock()
         expiry = "EXTRACT(EPOCH FROM account.connected_at)" if postgres else "unixepoch(account.connected_at)"
         locking = "FOR UPDATE OF post" if postgres else ""
         row = db.execute(
             f"""
-            SELECT post.post_text, post.attempt_count, account.id AS account_id,
+            SELECT post.post_text, post.attempt_count, post.scheduled_at, account.id AS account_id,
                    account.linkedin_sub, account.encrypted_access_token,
                    {expiry} + account.expires_in AS expires_at
             FROM linkedin_posts AS post
@@ -274,16 +299,29 @@ def authorize_scheduled_dispatch(claim: Claim, clock, dispatch_seconds: int):
             except (InvalidToken, AttributeError):
                 message = f"The LinkedIn connection could not be unlocked. {RECONNECT_MESSAGE}"
             else:
-                db.execute(
-                    """
-                    UPDATE linkedin_posts
-                    SET status = 'publishing', attempt_count = attempt_count + 1,
-                        claim_expires_at = ?, updated_at = ?, error_message = NULL
-                    WHERE id = ?
-                    """,
-                    (now + dispatch_seconds, now, claim.post_id),
-                )
-                return Dispatch(row["post_text"], token, row["linkedin_sub"], row["attempt_count"] + 1)
+                try:
+                    _, plan, _ = entitlements.effective(db, user_id, now)
+                    entitlements.check_account(db, user_id, row["account_id"], now)
+                    earlier = entitlements.count(
+                        db, f"""SELECT COUNT(*) AS count FROM linkedin_posts
+                            WHERE user_id = ? AND {entitlements.PENDING}
+                              AND (scheduled_at < ? OR (scheduled_at = ? AND id < ?))""",
+                        (user_id, row["scheduled_at"], row["scheduled_at"], claim.post_id),
+                    )
+                    if earlier >= plan.pending:
+                        raise entitlements.LimitReached("pending", entitlements.allowance(db, user_id, now))
+                    entitlements.reserve(db, user_id, claim.post_id, now)
+                except entitlements.LimitReached as error:
+                    message = str(error) + " Review this post and schedule it again when allowance is available."
+                else:
+                    db.execute(
+                        """UPDATE linkedin_posts
+                           SET status = 'publishing', attempt_count = attempt_count + 1,
+                               claim_expires_at = ?, updated_at = ?, error_message = NULL
+                           WHERE id = ?""",
+                        (now + dispatch_seconds, now, claim.post_id),
+                    )
+                    return Dispatch(row["post_text"], token, row["linkedin_sub"], row["attempt_count"] + 1)
 
         db.execute(
             """
@@ -311,6 +349,8 @@ def finish_dispatch(claim: Claim, outcome: Outcome, now: int) -> bool:
             (outcome.status, outcome.message, outcome.linkedin_post_id, outcome.retry_at,
              outcome.status, now, now, claim.post_id, claim.token),
         )
+        if cursor.rowcount == 1 and outcome.status in ("failed", "scheduled"):
+            entitlements.release(db, claim.post_id)
         return cursor.rowcount == 1
 
 

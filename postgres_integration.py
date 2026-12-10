@@ -23,6 +23,7 @@ import publish_worker as worker
 import saas_db as db
 import scheduling as jobs
 import mcp_store
+import entitlements
 from test_web_app import web_app
 
 
@@ -132,6 +133,23 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertEqual(sum(permit is not None for permit in permits), 1)
         self.assertTrue(db.update_post_attempt(post, self.owner, "published", "synthetic-post"))
         self.assertEqual(db.get_posts_for_user(self.owner)[0]["linkedin_post_id"], "synthetic-post")
+
+    def test_plan_reservations_serialize_across_distinct_post_submissions(self):
+        with patch.dict(os.environ, {"BILLING_PLANS_JSON": '{"free":{"posts":1}}'}):
+            submissions = iter([
+                db.get_or_create_post_submission(self.owner, self.account, "Synthetic " + str(i), str(uuid4()))[0]["id"]
+                for i in range(2)
+            ])
+
+            def authorize():
+                try:
+                    return db.authorize_post_dispatch(next(submissions), self.owner) is not None
+                except entitlements.LimitReached:
+                    return False
+
+            self.assertCountEqual(self.concurrently(authorize), [True, False])
+            with db.get_connection() as connection:
+                self.assertEqual(entitlements.allowance(connection, self.owner, entitlements.timestamp())["posts_used"], 1)
 
     def test_remote_mcp_upgrade_preserves_stage6_history(self):
         command.downgrade(self.config, "0001_pg_stage6")

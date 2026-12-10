@@ -14,6 +14,9 @@ For an approved Stage 7 rollout, follow [Remote MCP](REMOTE_MCP.md) after
 the base deployment is healthy. Keep public MCP access disabled during
 initial setup and verification.
 
+For Stage 8, [Billing](BILLING.md) documents the new schema and plan limits.
+The Oracle production Compose model keeps payment processing disabled.
+
 ## 1. Create the account and VM manually
 
 1. Sign up for Oracle Cloud Free Tier. Choose the home region carefully,
