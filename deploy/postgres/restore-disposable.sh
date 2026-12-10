@@ -17,7 +17,7 @@ createdb restored_publisher
 pg_restore --dbname=restored_publisher --no-owner --no-privileges \
     --exit-on-error --single-transaction
 
-psql -X -v ON_ERROR_STOP=1 -d restored_publisher <<'SQL'
+psql -X -A -t -v ON_ERROR_STOP=1 -d restored_publisher <<'SQL'
 DO $check$
 BEGIN
     IF (SELECT count(*) FROM public.alembic_version) <> 1
