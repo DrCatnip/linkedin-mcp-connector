@@ -13,7 +13,10 @@
 - [x] Obtained approval for the Stage 9 Git checkpoint and CI validation.
 - [x] Audited account deletion races, refresh rollback, webhook lease exhaustion, export size limits, and directory-safe surfaces.
 - [x] Repeated the 20-request webhook test at concurrency eight. Local minimum 2.8 ms, median 3.6 ms, maximum 172.0 ms, zero failures, and zero provider lookups.
-- [ ] Record updated native CI and image-audit evidence for the resulting checkpoint.
+- [x] Revalidated the staged snapshot with 143 SQLite and 16 PostgreSQL tests, no failures, errors or skips.
+- [x] Corrected the native closed-LinkedIn probe. Both native smoke and image audit steps executed successfully on that fix.
+- [x] Reviewed inherited image advisories and added targeted Bookworm updates for the application image.
+- [ ] Review remaining image findings and the exact deployment digests before VM cutover.
 - [ ] Verify external integrations and obtain the approvals in the launch checklist.
 
 ## Safe local demonstration

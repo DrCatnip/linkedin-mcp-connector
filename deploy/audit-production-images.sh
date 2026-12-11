@@ -26,17 +26,18 @@ for tag in linkedin-publisher:ci-stage9 postgres:17-bookworm caddy:2.11-alpine; 
     docker save "$tag" -o "$scratch/image.tar"
     "$scratch/grype" "docker-archive:$scratch/image.tar" --by-cve -o json > "$scratch/report.json"
     jq -e '.matches | type == "array"' "$scratch/report.json" >/dev/null
-    summary=$(jq -cr '[.matches[] | .vulnerability.severity] | group_by(.) |
-        map({(.[0]): length}) | add // {}' "$scratch/report.json")
-    printf '::notice title=Image audit %s %s::%s\n' "$tag" "$architecture" "$summary"
-    jq -r '[.matches[] | select(.vulnerability.severity == "Critical" or
-           (.vulnerability.severity == "High" and .vulnerability.fix.state == "fixed")) |
-           [.vulnerability.id,.vulnerability.severity,.artifact.name,.artifact.version,
-            .vulnerability.fix.state,(.vulnerability.fix.versions | join(","))] |
-           map(gsub("[^A-Za-z0-9.,:_@~+/-]"; "_")) | join(" ")] | unique | .[:8][]' "$scratch/report.json" |
-        while IFS= read -r finding; do printf '::notice title=Image finding %s %s::%s\n' "$tag" "$architecture" "$finding"; done
+    summary=$(jq -cr '
+        def counts: group_by(.) | map({(.[0]): length}) | add // {};
+        {total: ([.matches[].vulnerability.severity] | counts),
+         python: ([.matches[] | select(.artifact.type == "python") | .vulnerability.severity] | counts),
+         critical: ([.matches[] | select(.vulnerability.severity == "Critical") |
+             [.vulnerability.id,.artifact.name,.vulnerability.fix.state] | join(":")] | unique),
+         fixed_high: ([.matches[] | select(.vulnerability.severity == "High" and .vulnerability.fix.state == "fixed") |
+             [.vulnerability.id,.artifact.name] | join(":")] | unique | .[:16])}
+    ' "$scratch/report.json")
+    printf '::notice title=Image audit %s %s::%s %s %s\n' "$tag" "$architecture" "$tag" "$architecture" "$summary"
     jq -r '
-        "Cataloged packages: \(.source.distro // .distro // {} | .name // "unknown OS")",
+        "Cataloged distribution: \(.source.distro // .distro // {} | .name // "unknown OS")",
         "Total vulnerability matches: \(.matches | length)",
         "Severity counts: \(.matches | group_by(.vulnerability.severity) |
             map({(.[0].vulnerability.severity): length}) | add // {})",

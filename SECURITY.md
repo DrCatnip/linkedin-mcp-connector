@@ -64,6 +64,23 @@ protocol literals, and the fixed process entrypoint. These were reviewed
   the Gunicorn pin. Scan Linux transitive dependencies and production images
   in the approved checkpoint and deployment environments.
 
+The Stage 9 native scans identified inherited Debian advisories, including
+fixed versions for glibc, util-linux and PAM. The app image installs targeted
+Bookworm updates for the affected packages. The PostgreSQL and Caddy images
+are separately scanned. The image audit reports findings independently of
+the application's smoke-test result. Review the exact image identifiers and
+remaining High and Critical findings before deployment.
+
+Grype classifies Debian Bookworm's SQLite CVE-2025-7458 as Critical. Debian
+marks the affected Bookworm package as a minor issue without a security
+advisory. Exploitation requires the ability to execute arbitrary SQL in
+SQLite. Production uses PostgreSQL, and app queries bind user values.
+The finding still requires a documented disposition before promoting the
+affected image. [Debian SQLite advisory](https://security-tracker.debian.org/tracker/CVE-2025-7458) ·
+[glibc](https://security-tracker.debian.org/tracker/CVE-2026-136270) ·
+[util-linux](https://security-tracker.debian.org/tracker/CVE-2026-53613) ·
+[PAM](https://security-tracker.debian.org/tracker/CVE-2025-6020)
+
 [OAuth Security BCP](https://www.rfc-editor.org/rfc/rfc9700) ·
 [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) ·
 [OAuth token revocation](https://www.rfc-editor.org/rfc/rfc7009) ·
