@@ -29,7 +29,8 @@ for tag in linkedin-publisher:ci-stage9 postgres:17-bookworm caddy:2.11-alpine; 
     summary=$(jq -cr '
         def counts: group_by(.) | map({(.[0]): length}) | add // {};
         {total: ([.matches[].vulnerability.severity] | counts),
-         python: ([.matches[] | select(.artifact.type == "python") | .vulnerability.severity] | counts),
+         python: ([.matches[] | select(.artifact.type == "python") |
+             [.vulnerability.id,.artifact.name,.vulnerability.severity,.vulnerability.fix.state] | join(":")] | unique),
          critical: ([.matches[] | select(.vulnerability.severity == "Critical") |
              [.vulnerability.id,.artifact.name,.vulnerability.fix.state] | join(":")] | unique),
          fixed_high: ([.matches[] | select(.vulnerability.severity == "High" and .vulnerability.fix.state == "fixed") |

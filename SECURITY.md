@@ -79,7 +79,14 @@ The finding still requires a documented disposition before promoting the
 affected image. [Debian SQLite advisory](https://security-tracker.debian.org/tracker/CVE-2025-7458) ·
 [glibc](https://security-tracker.debian.org/tracker/CVE-2026-136270) ·
 [util-linux](https://security-tracker.debian.org/tracker/CVE-2026-53613) ·
-[PAM](https://security-tracker.debian.org/tracker/CVE-2025-6020)
+[PAM](https://security-tracker.debian.org/tracker/CVE-2025-6020) ·
+[Debian zlib](https://security-tracker.debian.org/tracker/CVE-2026-85091)
+
+The stock PostgreSQL and Caddy images remain deployment gates. Review the
+fixed glibc, util-linux and PAM packages in PostgreSQL and the Alpine zlib
+update for Caddy before selecting production digests. Obtain patched upstream
+images or use an explicitly reviewed rebuild. Re-scan the exact architecture
+selected for the VM. [Alpine zlib advisory](https://security.alpinelinux.org/vuln/CVE-2026-4738)
 
 [OAuth Security BCP](https://www.rfc-editor.org/rfc/rfc9700) ·
 [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) ·

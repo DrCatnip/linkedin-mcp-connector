@@ -6,7 +6,7 @@ COPY requirements.txt .
 # Apply the Bookworm updates identified in the native image audit.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
-        bsdutils libc6 libc-bin libpam0g libpam-runtime libpam-modules libpam-modules-bin \
+        bsdutils libc6 libc-bin libpam0g libpam-runtime libpam-modules libpam-modules-bin zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt \
     && groupadd --system publisher \
