@@ -30,6 +30,16 @@ BEGIN
        OR to_regclass('public.billing_payments') IS NULL
        OR to_regclass('public.billing_webhook_events') IS NULL
        OR to_regclass('public.publishing_usage') IS NULL
+       OR ((SELECT version_num FROM public.alembic_version) = '0004_pg_launch_security' AND (
+           to_regclass('public.mcp_refresh_families') IS NULL
+           OR to_regclass('public.mcp_refresh_tokens') IS NULL
+           OR to_regclass('public.mcp_family_access') IS NULL
+           OR to_regclass('public.account_security') IS NULL
+           OR to_regclass('public.security_rate_limits') IS NULL
+           OR to_regclass('public.retained_financial_records') IS NULL
+           OR to_regclass('public.payment_event_inbox') IS NULL
+           OR to_regclass('public.financial_review_events') IS NULL
+       ))
        OR NOT EXISTS (
            SELECT FROM pg_constraint
            WHERE conrelid = 'public.linkedin_posts'::regclass
@@ -46,5 +56,11 @@ SELECT 'Restored billing rows: ' || (SELECT count(*) FROM public.billing_subscri
     || '/' || (SELECT count(*) FROM public.billing_payments)
     || '/' || (SELECT count(*) FROM public.billing_webhook_events)
     || '/' || (SELECT count(*) FROM public.publishing_usage);
+SELECT to_regclass('public.mcp_refresh_families') IS NOT NULL AS stage9 \gset
+\if :stage9
+SELECT 'Restored security rows: ' || (SELECT count(*) FROM public.mcp_refresh_families)
+    || '/' || (SELECT count(*) FROM public.retained_financial_records)
+    || '/' || (SELECT count(*) FROM public.financial_review_events);
+\endif
 SQL
 printf '%s\n' 'Disposable restore finished; publisher schema and ownership constraint verified.'

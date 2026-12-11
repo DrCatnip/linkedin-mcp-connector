@@ -13,6 +13,9 @@ from dotenv import load_dotenv
 
 from config import ConfigurationError, load_worker_poll_seconds, log_level, postgres_url
 from database import DATABASE_ERRORS, is_database_contention
+import mcp_store
+import payment_inbox
+from payment_provider import configured_provider
 from linkedin_client import (
     LinkedInPublishError,
     LinkedInPublishUncertainError,
@@ -117,9 +120,16 @@ def process_one(clock=utc_now) -> bool:
 
 
 def run_worker(stop: Event, poll_seconds: int, *, once: bool = False, heartbeat=None) -> int:
+    next_maintenance = time.monotonic() + 60
+    provider = configured_provider()
     while not stop.is_set():
         try:
             did_work = process_one()
+            if provider is not None:
+                did_work = payment_inbox.process_one(provider) or did_work
+            if time.monotonic() >= next_maintenance:
+                mcp_store.maintenance()
+                next_maintenance = time.monotonic() + 60
         except DATABASE_ERRORS as error:
             if not is_database_contention(error):
                 log_event(LOG, logging.ERROR, "database_operation_failed")

@@ -40,7 +40,7 @@ https://{$PUBLIC_HOSTNAME} {
 			}
 		}
 	}
-	@private_logs path /redirect /authorize /token /integrations/mcp /integrations/mcp/*
+	@private_logs path /redirect /authorize /token /revoke /integrations/mcp /integrations/mcp/* /account /account/* /billing/webhooks/*
 	log_skip @private_logs
 
 	header {
@@ -52,10 +52,14 @@ https://{$PUBLIC_HOSTNAME} {
 	}
 
 	@public_mcp {
-		path /mcp /authorize /token /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
+		path /mcp /authorize /token /revoke /.well-known/oauth-authorization-server /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
 		expression `'{$REMOTE_MCP_PUBLIC:false}' == 'true'`
 	}
 	handle @public_mcp {
+		import publisher_proxy
+	}
+	@public_web expression `'{$PUBLIC_WEB_ACCESS:false}' == 'true'`
+	handle @public_web {
 		import publisher_proxy
 	}
 	@outside_setup not remote_ip {$SETUP_CLIENT_CIDR}

@@ -17,6 +17,7 @@ from alembic.config import Config
 import billing
 import entitlements as limits
 import payment_provider
+import payment_inbox
 import saas_db as db
 import scheduling
 from test_web_app import TEST_SETTINGS, web_app
@@ -238,6 +239,13 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(client.post(path, data=b" " * 65_537, headers=headers).status_code, 413)
         invalid_signature = hmac.new(PROVIDER_ENV["RAZORPAY_TEST_WEBHOOK_SECRET"].encode(), b"{", hashlib.sha256).hexdigest()
         self.assertEqual(client.post(path, data=b"{", headers={**headers, "X-Razorpay-Signature": invalid_signature}).status_code, 400)
+        with patch.object(payment_inbox, "get_connection", side_effect=sqlite3.OperationalError("Synthetic write failure")):
+            self.assertEqual(client.post(path, data=raw, headers=headers).status_code, 503)
+        self.assertEqual(client.post(path, data=raw, headers=headers).status_code, 204)
+        self.assertEqual(client.post(path, data=raw, headers={**headers, "X-Razorpay-Event-Id": "resent-under-another-id"}).status_code, 204)
+        with db.get_connection() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) AS count FROM payment_event_inbox").fetchone()["count"], 1)
+        self.assertEqual(billing.billing_details(self.owner)[2], [])
         with patch.object(payment_provider.RazorpayTest, "get_subscription", return_value=entity):
             original = billing._apply_charge
 
@@ -246,10 +254,11 @@ class BillingTests(unittest.TestCase):
                 raise sqlite3.OperationalError("Synthetic write failure")
 
             with patch.object(billing, "_apply_charge", side_effect=fail_after_writing):
-                self.assertEqual(client.post(path, data=raw, headers=headers).status_code, 503)
+                self.assertTrue(payment_inbox.process_one(self.provider))
             self.assertEqual(billing.billing_details(self.owner)[2], [])
             self.assertEqual(client.post(path, data=raw, headers=headers).status_code, 204)
             self.assertEqual(client.post(path, data=raw, headers=headers).status_code, 204)
+            self.assertTrue(payment_inbox.process_one(self.provider, clock=lambda: limits.timestamp() + 60))
         self.assertEqual(len(billing.billing_details(self.owner)[2]), 1)
 
     def test_financial_events_route_to_manual_review_without_entitlement_changes(self):
@@ -259,6 +268,22 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(self.deliver(reference, "dispute", kind="payment.dispute.created"), "manual_review")
         self.assertEqual(self.deliver(reference, "unrelated", kind="unrelated.event"), "ignored")
         self.assertEqual(billing.summary(self.owner)["plan"], "pro")
+
+    def test_interrupted_final_webhook_attempt_stays_visible_for_review(self):
+        reference = checkout(self.provider, self.owner)
+        raw, signature, entity = signed_event(self.provider, reference)
+        payment_inbox.accept(raw, signature, "interrupted-final", self.provider)
+        with db.get_connection() as connection:
+            connection.execute("""UPDATE payment_event_inbox SET state = 'processing', lease = 'synthetic-stale',
+                                  attempts = ?, available_at = 0""", (payment_inbox.MAX_ATTEMPTS,))
+        with patch.object(self.provider, "get_subscription", return_value=entity) as provider_fetch:
+            self.assertFalse(payment_inbox.process_one(self.provider))
+            provider_fetch.assert_not_called()
+        with db.get_connection() as connection:
+            row = connection.execute("SELECT state, lease, event_data FROM payment_event_inbox").fetchone()
+        self.assertEqual(row["state"], "review")
+        self.assertIsNone(row["lease"])
+        self.assertIsNotNone(row["event_data"])
 
     def test_web_controls_and_provider_boundary(self):
         client = web_app.app.test_client()

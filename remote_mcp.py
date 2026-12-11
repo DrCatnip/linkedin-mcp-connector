@@ -3,6 +3,7 @@
 import os
 from dataclasses import asdict
 from datetime import UTC, datetime
+from hmac import compare_digest
 from json import dumps, loads
 from time import monotonic
 from typing import Annotated, Any
@@ -18,7 +19,7 @@ from mcp.server.transport_security import RequestBodyLimitMiddleware, TransportS
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 from starlette.datastructures import Headers
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 import mcp_store as store
@@ -26,16 +27,17 @@ import billing
 import entitlements
 from database import DATABASE_ERRORS
 from linkedin_client import MAX_POST_LENGTH, validate_post_text
-from remote_oauth import READ, SCOPES, VERIFIER, WRITE, OAuthProvider, RemoteSettings
+from remote_oauth import OPAQUE, READ, SCOPES, VERIFIER, WRITE, OAuthProvider, RemoteSettings
 from saas_db import get_connection, get_connections_for_user, get_post_for_user, get_posts_for_user
 from scheduling import ScheduleError, get_scheduled_post, get_upcoming_posts, parse_schedule, schedule_snapshot
+from security_controls import canonical_address, limit_allowed
 
 Identifier = Annotated[int, Field(gt=0, lt=2**63)]
 PostText = Annotated[str, Field(max_length=MAX_POST_LENGTH)]
 PageSize = Annotated[int, Field(ge=1, le=50)]
 ActionResult = Annotated[CallToolResult, dict[str, Any]]
 BODY_LIMIT = 65_536
-OAUTH_PATHS = {"/authorize", "/token", "/.well-known/oauth-authorization-server",
+OAUTH_PATHS = {"/authorize", "/token", "/revoke", "/.well-known/oauth-authorization-server",
                "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource"}
 
 
@@ -62,6 +64,7 @@ def account_status(row):
 
 
 def add_tools(server, settings):
+    management_url = settings.issuer + ("/integrations/mcp" if settings.directory_safe else "/dashboard")
     read_hints = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False,
                                  idempotentHint=True)
     publish_hints = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True,
@@ -114,7 +117,11 @@ def add_tools(server, settings):
                 store.create_approval, int(token.subject), token.token, str(identifier), action, payload
             )
         except entitlements.LimitReached as error:
-            usage = {**error.usage, "upgrade_url": settings.issuer + "/pricing"}
+            usage = {key: value for key, value in error.usage.items() if key != "upgrade_url"}
+            if not settings.directory_safe:
+                usage["upgrade_url"] = settings.issuer + "/pricing"
+            else:
+                usage.pop("plan", None)
             return {"status": "limit_reached", "limit": error.kind, "usage": usage}
         except (ScheduleError, ValueError) as error:
             return {"status": "invalid_action", "message": str(error)}
@@ -123,7 +130,7 @@ def add_tools(server, settings):
         if row is None:
             return {"status": "unavailable", "message": "The authorization or submission is unavailable."}
         if row["consumed_at"] is not None:
-            return {"status": "already_confirmed", "dashboard_url": settings.issuer + "/dashboard"}
+            return {"status": "already_confirmed", "dashboard_url": management_url}
         if row["expires_at"] <= store.now():
             return {"status": "expired"}
         return {
@@ -239,21 +246,24 @@ def add_tools(server, settings):
     @server.tool(structured_output=True, annotations=read_hints, meta=meta([READ]))
     def get_dashboard_url() -> dict[str, Any]:
         """Return the dashboard URL for account management and publishing history."""
-        return {"dashboard_url": settings.issuer + "/dashboard"}
+        return {"dashboard_url": management_url}
 
-    @server.tool(structured_output=True, annotations=read_hints, meta=meta([READ]))
     async def get_subscription_status() -> dict[str, Any]:
         """Return your plan, usage, limits, reset time, and the application's pricing link."""
         usage = await read_data(billing.summary, user_id())
         return {**usage, "upgrade_url": settings.issuer + "/pricing"} if usage is not None else {"status": "temporarily_unavailable"}
 
+    if not settings.directory_safe:
+        server.tool(structured_output=True, annotations=read_hints, meta=meta([READ]))(get_subscription_status)
+
 
 class ProtocolBoundary:
     """Limit and sanitize protocol requests before the SDK processes them."""
 
-    def __init__(self, app, settings):
+    def __init__(self, app, settings, secret):
         self.app = app
         self.settings = settings
+        self.secret = secret
         self.authority = urlsplit(settings.issuer)
         self.window = -1
         self.counts = {}
@@ -266,7 +276,9 @@ class ProtocolBoundary:
         headers = Headers(scope=scope)
 
         async def error(status, reason, extra=None):
-            response = JSONResponse({"error": reason}, status, headers={"Cache-Control": "no-store", **(extra or {})})
+            response = JSONResponse({"error": reason}, status, headers={
+                "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", **(extra or {}),
+            })
             await response(scope, receive, send)
 
         if headers.getlist("host") != [self.authority.netloc] or scope.get("scheme") != self.authority.scheme:
@@ -282,8 +294,8 @@ class ProtocolBoundary:
         minute = int(monotonic() // 60)
         if minute != self.window:
             self.window, self.counts, self.total = minute, {}, 0
-        address = (scope.get("client") or ("unknown", 0))[0]
-        limit = 30 if path in ("/authorize", "/token") else 120
+        address = canonical_address((scope.get("client") or ("unknown", 0))[0])
+        limit = 30 if path in ("/authorize", "/token", "/revoke") else 120
         key = (address, "oauth" if limit == 30 else "protocol")
         count = self.counts.get(key, 0)
         if count >= limit or self.total >= 900:
@@ -291,7 +303,7 @@ class ProtocolBoundary:
         self.counts[key], self.total = count + 1, self.total + 1
 
         started = False
-        sensitive = path in ("/authorize", "/token")
+        sensitive = path in ("/authorize", "/token", "/revoke")
 
         async def safe_send(message):
             nonlocal started
@@ -300,18 +312,25 @@ class ProtocolBoundary:
                 message = dict(message, headers=[
                     (name, value) for name, value in message["headers"]
                     if name.lower() != b"access-control-allow-origin"
-                ] + [(b"referrer-policy", b"no-referrer")])
+                ] + [(b"referrer-policy", b"no-referrer"), (b"x-robots-tag", b"noindex, nofollow")])
             await send(message)
 
         try:
             with fail_after(20):
+                if sensitive or path == "/mcp":
+                    purpose, ceiling = ("oauth_ip", 30) if sensitive else ("mcp_ip", 120)
+                    def allow():
+                        return limit_allowed(self.secret, purpose, address, ceiling, 60,
+                                             global_limit=450 if sensitive else 1800)
+                    if not await to_thread.run_sync(allow):
+                        return await error(429, "rate_limited", {"Retry-After": "60"})
                 if path == "/authorize":
                     if scope["method"] != "GET":
                         return await error(405, "invalid_request", {"Allow": "GET"})
                     pairs = parse_qsl(scope["query_string"].decode(), max_num_fields=12)
                     if not self.valid_oauth(dict(pairs), pairs, token=False):
                         return await error(400, "invalid_request")
-                elif path == "/token":
+                elif path in ("/token", "/revoke"):
                     if scope["method"] != "POST":
                         return await error(405, "invalid_request", {"Allow": "POST"})
                     if headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
@@ -328,10 +347,29 @@ class ProtocolBoundary:
                             break
                     pairs = parse_qsl(body.decode(), max_num_fields=12)
                     values = dict(pairs)
-                    if not self.valid_oauth(values, pairs, token=True):
+                    fields_valid = (
+                        len(values) == len(pairs)
+                        and values.keys() <= {"client_id", "client_secret", "token", "token_type_hint"}
+                        and bool(OPAQUE.fullmatch(values.get("token", "")))
+                    ) if path == "/revoke" else self.valid_oauth(values, pairs, token=True)
+                    if not fields_valid:
                         return await error(400, "invalid_request")
                     if self.settings.client_auth == "none" and ("client_secret" in values or headers.get("authorization")):
                         return await error(400, "invalid_client")
+                    if path == "/revoke":
+                        client = values.get("client_id")
+                        secret = values.get("client_secret", "")
+                        if (client != self.settings.client_id or headers.get("authorization")
+                            or not compare_digest(secret.encode(), self.settings.client_secret.encode())):
+                            return await error(401, "invalid_client")
+                        await to_thread.run_sync(
+                            store.revoke_submitted_token, values["token"], client,
+                            self.settings.issuer, self.settings.resource,
+                        )
+                        return await Response(status_code=200, headers={
+                            "Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer",
+                            "X-Robots-Tag": "noindex, nofollow",
+                        })(scope, receive, send)
 
                     async def buffered_receive():
                         if body:
@@ -370,7 +408,8 @@ class ProtocolBoundary:
                      "invalid_target", "unsupported_grant_type", "access_denied", "unauthorized_client"}
             return await JSONResponse(
                 {"error": code if isinstance(code, str) and code in known else "request_failed"},
-                start["status"], headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                start["status"], headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                                          "X-Robots-Tag": "noindex, nofollow"},
             )(scope, receive, send)
         start["headers"] = [(key, value) for key, value in start["headers"]
                             if key.lower() not in (b"access-control-allow-origin", b"referrer-policy")]
@@ -383,11 +422,18 @@ class ProtocolBoundary:
                     params["iss"] = self.settings.issuer
                     start["headers"][i] = (name, redirect_prefix + urlencode(params).encode())
         start["headers"].append((b"referrer-policy", b"no-referrer"))
+        start["headers"].append((b"x-robots-tag", b"noindex, nofollow"))
         for message in response:
             await send(message)
 
     def valid_oauth(self, values, pairs, *, token):
-        if len(values) != len(pairs) or values.get("redirect_uri") != self.settings.redirect_uri:
+        if len(values) != len(pairs):
+            return False
+        if token and values.get("grant_type") == "refresh_token":
+            return (values.keys() <= {"grant_type", "refresh_token", "client_id", "client_secret", "scope", "resource"}
+                    and values.get("resource", self.settings.resource) == self.settings.resource
+                    and bool(OPAQUE.fullmatch(values.get("refresh_token", ""))))
+        if values.get("redirect_uri") != self.settings.redirect_uri:
             return False
         if values.get("resource") != self.settings.resource:
             return False
@@ -426,7 +472,7 @@ def create_remote_app(dashboard, settings):
     application.routes.insert(0, Route("/.well-known/oauth-protected-resource", resource_metadata))
     application.routes.insert(0, Route("/.well-known/oauth-protected-resource/mcp", resource_metadata))
     application.routes.append(Mount("/", WSGIMiddleware(dashboard, workers=4, send_queue_size=10)))
-    return ProtocolBoundary(RequestBodyLimitMiddleware(application, BODY_LIMIT), settings)
+    return ProtocolBoundary(RequestBodyLimitMiddleware(application, BODY_LIMIT), settings, dashboard.secret_key)
 
 
 def create_production_app():

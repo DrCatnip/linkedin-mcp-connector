@@ -26,6 +26,7 @@ def main():
     mode.add_argument("--postgres", action="store_true", help="Require the disposable PostgreSQL service.")
     mode.add_argument("--demo-mcp", action="store_true", help="Run only the isolated remote MCP demonstration.")
     mode.add_argument("--demo-billing", action="store_true", help="Run the isolated commercial workflow demonstration.")
+    mode.add_argument("--demo-launch", action="store_true", help="Run the isolated launch-readiness demonstration.")
     args = parser.parse_args()
     logging.disable(logging.INFO)
 
@@ -70,6 +71,8 @@ def main():
             "MIGRATION_DATABASE_URL": "",
             "BILLING_MODE": "disabled",
             "BILLING_PLANS_JSON": "{}",
+            "PUBLIC_REGISTRATION": "true",
+            "PUBLIC_INDEXING": "false",
             "DATABASE_PATH": str(root / "fallback.sqlite3"),
             "MIGRATION_DATABASE_PATH": str(root / "migration.sqlite3"),
             "BASELINE_STAMP_BACKUP": "",
@@ -102,6 +105,8 @@ def main():
                 suite = loader.loadTestsFromName(
                     "test_remote_mcp.RemoteMCPTests.test_commercial_demo_shared_limit_verified_upgrade_and_cancellation"
                 )
+            elif args.demo_launch:
+                suite = loader.loadTestsFromName("test_remote_mcp.RemoteMCPTests.test_local_launch_demo")
             else:
                 suite = loader.discover(".")
             result = unittest.TextTestRunner(verbosity=1).run(suite)

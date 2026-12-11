@@ -176,4 +176,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y age
       - name: Test isolated production stack, remote MCP, HTTPS, and encrypted restore
+        env:
+          PUBLISHER_SMOKE_IMAGE: linkedin-publisher:ci-stage9
         run: bash deploy/smoke-production.sh
+      - name: Audit native production images and Linux dependencies
+        run: bash deploy/audit-production-images.sh

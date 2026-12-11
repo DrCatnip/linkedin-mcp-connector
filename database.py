@@ -13,7 +13,7 @@ from sqlite_database import get_connection as open_sqlite
 
 
 DATABASE_ERRORS = (sqlite3.Error, SQLAlchemyError)
-POSTGRES_REVISION = "0003_pg_billing"
+POSTGRES_REVISION = "0004_pg_launch_security"
 
 
 def postgres_engine(url, *, migration=False):
@@ -96,6 +96,14 @@ def assert_postgres_ready(connection):
           AND to_regclass('public.billing_payments') IS NOT NULL
           AND to_regclass('public.billing_webhook_events') IS NOT NULL
           AND to_regclass('public.publishing_usage') IS NOT NULL
+          AND to_regclass('public.mcp_refresh_families') IS NOT NULL
+          AND to_regclass('public.mcp_refresh_tokens') IS NOT NULL
+          AND to_regclass('public.mcp_family_access') IS NOT NULL
+          AND to_regclass('public.account_security') IS NOT NULL
+          AND to_regclass('public.security_rate_limits') IS NOT NULL
+          AND to_regclass('public.retained_financial_records') IS NOT NULL
+          AND to_regclass('public.payment_event_inbox') IS NOT NULL
+          AND to_regclass('public.financial_review_events') IS NOT NULL
         """
     ).fetchone()
     if (

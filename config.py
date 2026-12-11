@@ -204,7 +204,7 @@ class BaseConfig:
             "PERMANENT_SESSION_LIFETIME": timedelta(
                 hours=session_lifetime_hours
             ),
-            "SESSION_REFRESH_EACH_REQUEST": True,
+            "SESSION_REFRESH_EACH_REQUEST": False,
         }
 
 

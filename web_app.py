@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 
 from flask import (
     Flask,
+    abort,
     flash,
     get_flashed_messages,
     redirect,
@@ -21,10 +22,7 @@ from flask import (
 )
 from flask_wtf.csrf import CSRFProtect, generate_csrf
 from markupsafe import Markup
-from werkzeug.security import (
-    check_password_hash,
-    generate_password_hash,
-)
+from werkzeug.security import generate_password_hash
 
 from config import load_config
 import billing
@@ -33,6 +31,11 @@ from database import DATABASE_ERRORS
 from entitlements import LimitReached
 from operational_health import log_event
 from remote_dashboard import register_dashboard as register_remote_dashboard
+from security_controls import (
+    AUTH_METHOD, DUMMY_HASH, csp_nonce, enabled, limit_allowed, password_matches, password_valid,
+    register_account_controls, revoke_browser_sessions,
+)
+from launch_web import landing, register_launch_pages, registration_open
 from saas_db import (
     authorize_post_dispatch,
     check_database_readiness,
@@ -78,7 +81,7 @@ AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 
-SCOPES = "openid profile email w_member_social"
+SCOPES = "openid profile w_member_social"
 
 
 def csrf_field():
@@ -92,7 +95,7 @@ def csrf_field():
 app.jinja_env.globals["csrf_field"] = csrf_field
 
 
-def page(title, content):
+def page(title, content, *, head=""):
     return f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -101,6 +104,7 @@ def page(title, content):
         <meta name="viewport"
               content="width=device-width, initial-scale=1.0">
         <title>{escape(title)} - Social Publisher</title>
+        {head}
         <style>
             * {{ box-sizing: border-box; }}
             body {{
@@ -220,7 +224,13 @@ def current_user():
     if not user_id:
         return None
 
-    return get_user_by_id(user_id)
+    user = get_user_by_id(user_id)
+    signed_in = session.get("signed_in_at")
+    expired = signed_in is not None and time() - signed_in >= app.permanent_session_lifetime.total_seconds()
+    if user is None or expired or user["session_version"] != session.get("session_version", 0):
+        session.clear()
+        return None
+    return user
 
 
 def login_required():
@@ -244,24 +254,25 @@ def readiness():
     return {"status": "ready"}, 200, {"Cache-Control": "no-store"}
 
 
+@app.get("/health/mcp")
+def mcp_readiness():
+    if app.config.get("REMOTE_MCP") is None:
+        return {"status": "disabled"}, 404, {"Cache-Control": "no-store"}
+    return readiness()
+
+
 @app.route("/")
 def home():
     if current_user():
         return redirect(url_for("dashboard"))
 
-    content = """
-        <h1>Social Publisher</h1>
-        <p>AI-assisted social publishing, starting with LinkedIn.</p>
-        <a class="button" href="/signup">Create account</a>
-        <a class="button secondary" href="/login">Log in</a>
-        <p><a href="/pricing">Compare plans</a></p>
-    """
-
-    return page("Home", content)
+    return landing(page)
 
 
 @app.route("/signup", methods=["GET", "POST"])
 def signup():
+    if not registration_open():
+        abort(404)
     if current_user():
         return redirect(url_for("dashboard"))
 
@@ -271,29 +282,22 @@ def signup():
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
 
-        if not email or "@" not in email:
+        local, _, domain = email.partition("@")
+        if not local or not domain or len(email) > 254 or email.count("@") != 1 or any(char.isspace() for char in email):
             error = "Please enter a valid email address."
-        elif len(password) < 10:
-            error = "Password must be at least 10 characters."
+        elif not password_valid(password):
+            error = "Password must have 12 to 128 characters."
         else:
-            existing_user = get_user_by_email(email)
-
-            if existing_user:
-                error = "An account with this email already exists."
-            else:
-                password_hash = generate_password_hash(password)
-
-                try:
-                    user_id = create_user(email, password_hash)
-                    session.clear()
-                    session.permanent = True
-                    session["user_id"] = user_id
-
-                    return redirect(url_for("dashboard"))
-
-                except Exception:
-                    log_event(app.logger, logging.ERROR, "signup_failed")
-                    error = "Could not create your account."
+            password_hash = generate_password_hash(password, method=AUTH_METHOD)
+            try:
+                user_id = create_user(email, password_hash)
+                session.clear()
+                session.permanent = True
+                session.update(user_id=user_id, session_version=0, signed_in_at=int(time()))
+                return redirect(url_for("dashboard"))
+            except DATABASE_ERRORS:
+                log_event(app.logger, logging.WARNING, "signup_failed")
+                error = "Could not create your account."
 
     content = f"""
         <h1>Create your account</h1>
@@ -309,7 +313,7 @@ def signup():
             <label>Password</label>
             <input type="password" name="password"
                    autocomplete="new-password"
-                   minlength="10" required>
+                   minlength="12" maxlength="128" required>
 
             <button type="submit">Sign up</button>
         </form>
@@ -331,20 +335,22 @@ def login():
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
 
-        user = get_user_by_email(email)
-
-        if user and check_password_hash(
-            user["password_hash"], password
-        ):
+        if not limit_allowed(app.secret_key, "login_account", email[:254], 12, 900):
+            log_event(app.logger, logging.WARNING, "login_throttled")
+            return {"error": "rate_limited"}, 429, {"Retry-After": "900"}
+        user = get_user_by_email(email) if len(email) <= 254 else None
+        matches = password_matches(user["password_hash"] if user else DUMMY_HASH, password)
+        if user and matches:
             return_path = session.get("mcp_login_path")
             session.clear()
             session.permanent = True
-            session["user_id"] = user["id"]
+            session.update(user_id=user["id"], session_version=user["session_version"], signed_in_at=int(time()))
 
             if return_path and return_path.startswith("/integrations/mcp/"):
                 return redirect(return_path)
             return redirect(url_for("dashboard"))
 
+        log_event(app.logger, logging.WARNING, "authentication_failed")
         error = "Email or password is incorrect."
 
     content = f"""
@@ -364,7 +370,7 @@ def login():
             <button type="submit">Log in</button>
         </form>
 
-        <p>New here? <a href="/signup">Create an account</a></p>
+        {'<p>New here? <a href="/signup">Create an account</a></p>' if registration_open() else ''}
     """
 
     return page("Log in", content)
@@ -372,6 +378,9 @@ def login():
 
 @app.route("/logout", methods=["POST"])
 def logout():
+    owner = current_user()
+    if owner is not None:
+        revoke_browser_sessions(owner["id"])
     session.clear()
     return redirect(url_for("home"))
 
@@ -451,7 +460,7 @@ def dashboard():
                     </div>
                 </form>
             </section>
-            <script>
+            <script nonce="{csp_nonce()}">
                 (function () {{
                     const form = document.getElementById("publish-form");
                     const textarea = document.getElementById("post-text");
@@ -508,6 +517,10 @@ def dashboard():
         for category, message in get_flashed_messages(with_categories=True)
     )
     usage = billing.summary(user["id"])
+    settings = app.config.get("REMOTE_MCP")
+    directory_safe = settings is not None and settings.directory_safe
+    commercial_links = "" if directory_safe else '<a href="/billing">Billing and usage</a> · <a href="/pricing">Compare plans</a>'
+    plan_label = "" if directory_safe else f'{escape(usage["plan"].title())} plan · '
 
     history_html = ""
     for post in get_posts_for_user(user["id"], include_upcoming=False):
@@ -538,8 +551,8 @@ def dashboard():
         <h1>Your dashboard</h1>
         <p>Logged in as <strong>{escape(user['email'])}</strong></p>
         {messages_html}
-        <p>{escape(usage["plan"].title())} plan · {usage["posts_remaining"]} posts remaining.
-           <a href="/billing">Billing and usage</a> · <a href="/pricing">Compare plans</a></p>
+        <p>{plan_label}{usage["posts_remaining"]} posts remaining. {commercial_links}</p>
+        <p><a href="/account">Account, export, and deletion</a> · <a href="/onboarding">Publishing and connection help</a></p>
         {'<p><a href="/integrations/mcp">Manage ChatGPT and MCP access</a></p>' if app.config.get("REMOTE_MCP") else ""}
 
         <a class="button" href="/connect/linkedin">
@@ -730,7 +743,9 @@ def execute_immediate_publish(user_id, connection_id, post_text, submission_id):
     try:
         linked_account = authorize_post_dispatch(post_id, user_id)
     except LimitReached as error:
-        return finish_publish(post_id, user_id, "failed", str(error))
+        settings = app.config.get("REMOTE_MCP")
+        message = "Your publishing allowance has been reached." if settings and settings.directory_safe else str(error)
+        return finish_publish(post_id, user_id, "failed", message)
     except DATABASE_ERRORS:
         return finish_publish(
             post_id, user_id, "failed",
@@ -944,11 +959,23 @@ def cancel_schedule(post_id):
     return redirect(url_for("dashboard"))
 
 
-@app.route("/connect/linkedin")
+@app.route("/connect/linkedin", methods=["GET", "POST"])
 def connect_linkedin():
     if not current_user():
         return redirect(url_for("login"))
-
+    if not enabled("LINKEDIN_CONNECT_ENABLED", default=app.config["APP_ENV"] == "development"):
+        return page("LinkedIn connection", "<h1>LinkedIn connection is currently closed</h1>"), 403
+    if request.method == "GET":
+        return page("Connect LinkedIn", f"""<h1>Connect your LinkedIn profile</h1>
+            <p>Social Publisher retrieves your LinkedIn profile ID and name when you connect or reconnect.
+               It stores the access token encrypted and sends your approved text and member identifier
+               to LinkedIn when your post is due. The app does not refresh your profile in the background.</p>
+            <p>Disconnect in the dashboard to remove the stored profile and credential.
+               From <a href="/account">account settings</a> you can export or delete your account data.
+               Posts already sent to LinkedIn remain subject to LinkedIn's controls.</p>
+            <form method="post">{csrf_field()}<button name="consent" value="yes">Agree and continue to LinkedIn</button></form>""")
+    if request.form.get("consent") != "yes":
+        abort(400)
     if not app.config["LINKEDIN_CLIENT_ID"] or not app.config["LINKEDIN_CLIENT_SECRET"]:
         return "LinkedIn credentials are missing from .env", 500
 
@@ -970,6 +997,8 @@ def connect_linkedin():
 
 @app.route("/redirect")
 def linkedin_callback():
+    if not enabled("LINKEDIN_CONNECT_ENABLED", default=app.config["APP_ENV"] == "development"):
+        abort(404)
     error = request.args.get("error")
 
     if error:
@@ -989,6 +1018,7 @@ def linkedin_callback():
         or returned_state != expected_state
         or not oauth_user_id
         or session.get("user_id") != oauth_user_id
+        or current_user() is None
     ):
         session.pop("oauth_state", None)
         session.pop("oauth_user_id", None)
@@ -1052,9 +1082,10 @@ def linkedin_callback():
             user_id=oauth_user_id,
             linkedin_sub=linkedin_sub,
             name=profile.get("name"),
-            email=profile.get("email"),
+            email=None,
             access_token=access_token,
             expires_in=expires_in,
+            expected_session_version=session.get("session_version", 0),
         )
 
         return redirect(url_for("dashboard"))
@@ -1062,6 +1093,8 @@ def linkedin_callback():
     except LimitReached as error:
         flash(str(error), "warning")
         return redirect(url_for("dashboard"))
+    except PermissionError:
+        return "Account session expired. Sign in and reconnect LinkedIn.", 403
     except requests.RequestException:
         log_event(app.logger, logging.ERROR, "linkedin_oauth_transport_failed")
         return "Could not contact LinkedIn. Please try again.", 502
@@ -1093,6 +1126,8 @@ def disconnect(connection_id):
 
 register_remote_dashboard(app, current_user, page, csrf_field, execute_immediate_publish)
 register_billing(app, csrf, current_user, page, csrf_field)
+register_account_controls(app, current_user, page, csrf_field)
+register_launch_pages(app, page)
 
 
 if __name__ == "__main__":

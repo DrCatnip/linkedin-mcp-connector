@@ -39,7 +39,7 @@ SETUP_CLIENT_CIDR=172.30.62.0/28
 REMOTE_MCP_ORIGIN=https://publisher.example.test
 REMOTE_MCP_CLIENT_ID=synthetic-mcp
 REMOTE_MCP_REDIRECT_URI=https://client.example.test/callback
-PUBLISHER_IMAGE=linkedin-publisher:$PUBLISHER_PROJECT
+PUBLISHER_IMAGE=${PUBLISHER_SMOKE_IMAGE:-linkedin-publisher:$PUBLISHER_PROJECT}
 PG_TLS_DIR=$scratch/db-tls
 PG_ADMIN_PASSWORD_FILE=$scratch/pg-init
 DATABASE_URL=postgresql://publisher_app:$pg_runtime@db/publisher?sslmode=verify-full&sslrootcert=/run/publisher-ca/ca.crt
@@ -254,8 +254,12 @@ form = urlencode({
 form_headers = {"Content-Type": "application/x-www-form-urlencoded"}
 status, body, _ = exchange("/token", form_headers, body=form)
 assert status == 200
-access_token = loads(body)["access_token"]
+tokens = loads(body)
+access_token = tokens["access_token"]
 assert exchange("/token", form_headers, body=form)[0] == 400
+assert exchange("/signup")[0] == 404
+assert exchange("/sitemap.xml")[0] == 404
+assert exchange("/legal/drafts")[0] == 404
 headers = {
     "Authorization": f"Bearer {access_token}", "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25",
@@ -274,6 +278,14 @@ assert status == 200 and loads(body)["result"]["structuredContent"]["status"] ==
 status, body, _ = rpc("tools/call", {"name": "get_subscription_status", "arguments": {}})
 assert status == 200 and loads(body)["result"]["structuredContent"]["plan"] == "free"
 assert exchange("/billing/webhooks/razorpay", form_headers, body="synthetic")[0] == 404
+refresh_form = urlencode({"grant_type": "refresh_token", "client_id": "synthetic-mcp",
+                          "resource": resource, "refresh_token": tokens["refresh_token"]})
+status, body, _ = exchange("/token", form_headers, body=refresh_form)
+assert status == 200 and loads(body)["refresh_token"] != tokens["refresh_token"]
+headers["Authorization"] = "Bearer " + loads(body)["access_token"]
+assert rpc("tools/list", {})[0] == 200
+assert exchange("/token", form_headers, body=refresh_form)[0] == 400
+assert rpc("tools/list", {})[0] == 401
 status, body, _ = browser("/integrations/mcp")
 assert status == 200
 assert browser("/integrations/mcp", {"csrf_token": csrf(body)})[0] == 303
@@ -315,6 +327,12 @@ WITH fixture AS (
     SELECT id, 'Synthetic restored history', 'published' FROM public.users RETURNING id, user_id
 )
 INSERT INTO public.publishing_usage (post_id, user_id, period_start) SELECT id, user_id, 0 FROM fixture;
+INSERT INTO public.retained_financial_records
+    (payment_id, provider_subscription, amount_minor, currency, plan, paid_at, retain_until)
+VALUES ('pay_RetainedBackup', 'sub_Synthetic', 29900, 'INR', 'pro', 1, 2);
+INSERT INTO public.financial_review_events
+    (event_id, event_type, payment_ref, provider_ref, amount_minor, currency, received_at)
+VALUES ('synthetic-review', 'refund.processed', 'pay_RetainedBackup', 'rfnd_Synthetic', 100, 'INR', 1);
 COMMIT;
 SQL
 archive=$(bash "$root/deploy/ops.sh" "$env_file" backup "$scratch/backups" "$recipient")
@@ -322,6 +340,7 @@ bash "$root/deploy/ops.sh" "$env_file" restore-test "$archive" "$scratch/backup.
     tee "$scratch/restore-results.txt"
 grep -Fx 'Restored user rows: 1' "$scratch/restore-results.txt"
 grep -Fx 'Restored billing rows: 1/1/1/1' "$scratch/restore-results.txt"
+grep -Fx 'Restored security rows: 1/1/1' "$scratch/restore-results.txt"
 
 phase="verifying graceful service shutdown"
 "${compose[@]}" stop -t 30 caddy worker web

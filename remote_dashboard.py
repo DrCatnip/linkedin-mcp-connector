@@ -37,7 +37,7 @@ def register_dashboard(app, current_user, page, csrf_field, publish):
             response.headers["Cache-Control"] = "no-store"
             response.headers["Referrer-Policy"] = "same-origin"
             response.headers["X-Frame-Options"] = "DENY"
-            response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+            response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
         return response
 
     def sign_in():
@@ -156,7 +156,9 @@ def register_dashboard(app, current_user, page, csrf_field, publish):
                         user_id, payload["post_id"], schedule, timestamp, expected=payload["expected"]
                     )
         except (ScheduleError, LimitReached) as error:
-            return make_response(page("Action unavailable", f"<h1>Action unavailable</h1><p>{escape(str(error))}</p>"), 409)
+            text = ("This action exceeds your current publishing allowance."
+                    if isinstance(error, LimitReached) and app.config["REMOTE_MCP"].directory_safe else str(error))
+            return make_response(page("Action unavailable", f"<h1>Action unavailable</h1><p>{escape(text)}</p>"), 409)
         except DATABASE_ERRORS:
             return make_response(page("Action outcome unavailable",
                                       "<h1>Action outcome unavailable</h1><p>Check the dashboard before trying again.</p>"), 503)

@@ -15,8 +15,17 @@ The production PostgreSQL migration chain uses an explicit
 `MIGRATION_DATABASE_URL` and the `alembic -n postgresql` command.
 See [PostgreSQL initialization and deployment](DEPLOYMENT.md).
 
-Current heads are `0006_billing` on SQLite and `0003_pg_billing` on
-PostgreSQL. Stage 8 adds checkout, payment, webhook receipt, and publishing
+Current heads are `0007_launch_security` on SQLite and
+`0004_pg_launch_security` on PostgreSQL. Stage 9 adds refresh token families,
+hashed refresh tokens, token-family linkage, browser session state, rate
+counters, a minimized webhook inbox, detached financial retention and
+operator review records. Stage 9 downgrade refuses populated security or
+retention tables. Stop writers and use forward repair or restore a verified
+backup. Existing MCP access tokens keep their original expiry and require
+renewed consent before the first refresh token can be issued.
+
+Stage 8 introduced `0006_billing` on SQLite and `0003_pg_billing` on
+PostgreSQL for checkout, payment, webhook receipt and publishing
 usage tables while preserving the existing app and MCP records. The Stage 8
 downgrades remove billing and usage state. Production downgrades and downgrades of populated tables require the explicit
 Alembic flag `-x confirm_billing_data_loss=yes` before `downgrade`. Stop writers

@@ -23,7 +23,7 @@ from verify_migration_schema import inspect_migration_target
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
 ALEMBIC_CONFIG = PROJECT_DIRECTORY / "alembic.ini"
 BASELINE_REVISION = "0001_baseline"
-HEAD_REVISION = "0006_billing"
+HEAD_REVISION = "0007_launch_security"
 
 
 class MigrationTests(unittest.TestCase):
@@ -73,7 +73,9 @@ class MigrationTests(unittest.TestCase):
                 set(inspector.get_table_names()),
                 {"users", "linkedin_connections", "linkedin_posts", "alembic_version",
                  "mcp_oauth_codes", "mcp_access_tokens", "mcp_action_approvals",
-                 "billing_subscriptions", "billing_payments", "billing_webhook_events", "publishing_usage"},
+                 "billing_subscriptions", "billing_payments", "billing_webhook_events", "publishing_usage",
+                 "mcp_refresh_families", "mcp_refresh_tokens", "mcp_family_access", "account_security",
+                 "security_rate_limits", "retained_financial_records", "payment_event_inbox", "financial_review_events"},
             )
             self.assertEqual(
                 [

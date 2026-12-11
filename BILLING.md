@@ -100,9 +100,12 @@ until the test merchant and endpoint are available.
 
 ## Webhook and lifecycle policy
 
-The route verifies the raw-body HMAC and checks the merchant before trusting
-provider data. It reconciles subscription and customer references through
-the authenticated test API. A captured charge must match the saved plan,
+The route verifies the raw-body HMAC and checks the merchant, then saves a
+minimal event projection before acknowledgement. An interrupted final
+processing attempt or a late capture with no remaining checkout is surfaced
+for manual review. The existing worker
+reconciles subscription and customer references through the authenticated
+test API with bounded retries. A captured charge must match the saved plan,
 amount, currency, and billing window. The event receipt, payment record,
 and entitlement update commit together. Event ID, payment ID, and
 subscription-period constraints prevent duplicate activation even if the
@@ -143,7 +146,9 @@ For PostgreSQL use `--postgres` with an explicitly exported authorized
 `DATABASE_URL`. The CLI displays aggregate plan, payment and webhook results.
 It cannot grant or revoke access or modify payment records.
 
-SQLite head is `0006_billing`. PostgreSQL head is `0003_pg_billing`. Apply
+Stage 8 introduced `0006_billing` on SQLite and `0003_pg_billing` on
+PostgreSQL. Stage 9 adds `0007_launch_security` and
+`0004_pg_launch_security` respectively. Apply
 the normal explicit migration and runtime-grant steps during an approved
 deployment. A downgrade in production or of populated tables requires `-x confirm_billing_data_loss=yes`
 before the `downgrade` subcommand. Stop writers and verify an encrypted backup first. Keep the
@@ -153,8 +158,48 @@ and the adapter refuses test activation outside development.
 
 Before commercial launch, approve final pricing, currency, tax and invoice
 treatment, cancellation/refund and dispute policy, merchant eligibility,
-payment routing, customer disclosures, and reconciliation procedures. Test
+payment routing, customer disclosures, and reconciliation procedures. Verify
 actual sandbox payloads and hosted checkout on approved infrastructure before
-adding a live-only activation path. The MCP token still expires after 30
-minutes and requires renewed consent. Verify the reconnect workflow and
-design secure refresh rotation before relying on unattended paying-user use.
+adding a live-only activation path. The MCP access token still expires after
+up to 30 minutes. Stage 9 provides a rotating refresh token for eligible
+clients. Live ChatGPT refresh behavior remains a deployment check.
+
+## Razorpay sandbox verification sequence
+
+1. Obtain approval for a separate Razorpay test merchant environment and
+   isolated HTTPS ingress to a disposable development deployment. Keep
+   the production webhook disabled. Sign in privately, select Test mode,
+   and set the test API credentials and a distinct signing secret using
+   the sanitized template outside Git.
+2. Create test monthly Pro and Business plans matching the app’s configured
+   minor-unit amounts and currency. Record the test merchant and plan IDs
+   privately. Enable only approved webhook types for test capture, failure,
+   cancellation, refunds and disputes. Start the test publishing worker
+   without real LinkedIn credentials.
+3. Register a synthetic Free account, open hosted checkout, and verify the
+   browser redirect alone grants no access. Use Razorpay’s documented test
+   card or other supported mock payment method. Verify the immediate-start
+   charge through signed `subscription.charged` and check the resulting paid
+   period. Measure ingress acknowledgement against Razorpay’s five-second
+   deadline and confirm the worker can recover after an accepted event.
+4. Repeat and redeliver a provider event. Verify the idempotent payment
+   record, invalid signature rejection, safe retry after a simulated database
+   outage, and no duplicate provider operation after an ambiguous create or
+   cancellation.
+5. Use the test Dashboard simulation for a subsequent charge, charge
+   failure, halted state and cancellation. Compare paid access and paid
+   dates before and after the transition. Use separate approved sandbox
+   test cases for refund, partial refund and dispute events where supported.
+6. Reconcile the test event inbox, provider dashboard, local payment
+   records and sanitized statement export. Record discrepancies, measured
+   timings and failed cases. Verify secret rotation and alerting procedures
+   before any live payment review.
+
+Tax display, merchant name, support contact and address disclosure are
+configurable. The app issues a payment summary with provider references.
+It collects no billing addresses and issues no statutory tax invoices.
+
+[Test subscriptions](https://razorpay.com/docs/payments/subscriptions/test) ·
+[Webhook delivery guidance](https://razorpay.com/docs/webhooks/best-practices) ·
+[Test disputes](https://razorpay.com/docs/payments/disputes/test/) ·
+[Refunds](https://razorpay.com/docs/payments/refunds/)

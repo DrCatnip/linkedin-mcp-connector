@@ -10,6 +10,14 @@ entry point, OAuth configuration, rollout, and required database migration.
 Stage 8 applies local plan limits in production but keeps payment processing
 disabled. Follow [Billing](BILLING.md) for migrations and test-mode setup and the
 [Stage 8 launch checklist](STAGE8_PROGRESS.md#launch-readiness) before public onboarding.
+Stage 9 adds browser and MCP security controls, webhook reconciliation, and
+operator diagnostics. Before opening any gates, follow
+[Stage 9 launch readiness](LAUNCH_READINESS.md) and [operations](OPERATIONS.md).
+Production registration, indexing, LinkedIn OAuth initiation, unrestricted web
+access, outbound email and payments default to closed or disabled. Public MCP
+network exposure requires the existing explicit edge gate.
+Indexing requires explicit approval for both public web access and indexing.
+Review the architecture-specific image audit before promoting a build.
 Both use PostgreSQL and the same token-encryption key. The web service also needs
 the Flask session secret and LinkedIn OAuth client configuration. A TLS reverse
 proxy serves public HTTPS and forwards requests to Gunicorn on a private network.

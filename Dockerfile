@@ -11,6 +11,7 @@ COPY alembic.ini config.py database.py db_models.py gunicorn.conf.py health_prob
     linkedin_client.py migration_safety.py operational_health.py publish_worker.py \
     mcp_store.py remote_oauth.py remote_dashboard.py remote_mcp.py stage7_schema.py \
     billing.py billing_admin.py billing_dashboard.py entitlements.py payment_provider.py stage8_schema.py \
+    launch_web.py security_controls.py payment_inbox.py stage9_schema.py operator_tools.py \
     saas_db.py scheduling.py sqlite_database.py web_app.py web_entrypoint.py wsgi.py ./
 COPY migrations/ migrations/
 COPY postgres_migrations/ postgres_migrations/

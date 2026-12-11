@@ -54,7 +54,7 @@ def check_database_readiness():
     try:
         with engine.connect() as connection:
             revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
-            if revision != ["0006_billing"]:
+            if revision != ["0007_launch_security"]:
                 raise RuntimeError("SQLite schema is out of date.")
     finally:
         engine.dispose()
@@ -118,9 +118,9 @@ def get_user_by_email(email):
     with get_connection() as connection:
         return connection.execute(
             """
-            SELECT id, email, password_hash
-            FROM users
-            WHERE email = ?
+            SELECT u.id, u.email, u.password_hash, COALESCE(s.session_version, 0) AS session_version
+            FROM users AS u LEFT JOIN account_security AS s ON s.user_id = u.id
+            WHERE u.email = ?
             """,
             (email,),
         ).fetchone()
@@ -130,9 +130,9 @@ def get_user_by_id(user_id):
     with get_connection() as connection:
         return connection.execute(
             """
-            SELECT id, email
-            FROM users
-            WHERE id = ?
+            SELECT u.id, u.email, COALESCE(s.session_version, 0) AS session_version
+            FROM users AS u LEFT JOIN account_security AS s ON s.user_id = u.id
+            WHERE u.id = ?
             """,
             (user_id,),
         ).fetchone()
@@ -145,6 +145,8 @@ def save_connection(
     email,
     access_token,
     expires_in,
+    *,
+    expected_session_version=None,
 ):
     encrypted_token = get_cipher().encrypt(
         access_token.encode()
@@ -152,6 +154,12 @@ def save_connection(
 
     with get_connection() as connection:
         entitlements.lock_user(connection, user_id)
+        if expected_session_version is not None:
+            owner = connection.execute("""SELECT COALESCE(s.session_version, 0) AS version FROM users AS u
+                                          LEFT JOIN account_security AS s ON s.user_id = u.id WHERE u.id = ?""",
+                                       (user_id,)).fetchone()
+            if owner is None or owner["version"] != expected_session_version:
+                raise PermissionError("Account session is no longer valid.")
         if connection.execute(
             "SELECT 1 FROM linkedin_connections WHERE user_id = ? AND linkedin_sub = ?", (user_id, linkedin_sub)
         ).fetchone() is None:

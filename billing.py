@@ -35,7 +35,7 @@ def billing_details(user_id):
         usage = entitlements.allowance(db, user_id, entitlements.timestamp())
         current = entitlements.subscription(db, user_id)
         payments = db.execute(
-            """SELECT s.plan, p.amount_minor, p.currency, p.received_at, p.period_end
+            """SELECT s.plan, p.payment_id, p.amount_minor, p.currency, p.received_at, p.period_end
                FROM billing_payments AS p JOIN billing_subscriptions AS s ON s.id = p.subscription_id
                WHERE s.user_id = ? ORDER BY p.received_at DESC LIMIT 50""", (user_id,),
         ).fetchall()
@@ -157,7 +157,7 @@ def _apply_charge(db, row, payment, entity, event_at, now):
     return "payment_recorded"
 
 
-def process_webhook(raw, signature, event_id, provider):
+def verify_webhook(raw, signature, event_id, provider):
     if not provider.verify_signature(raw, signature):
         raise BillingError("Invalid webhook signature.")
     if not isinstance(event_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", event_id) is None:
@@ -171,10 +171,34 @@ def process_webhook(raw, signature, event_id, provider):
     if (not isinstance(event_type, str) or len(event_type) > 80 or not isinstance(payload, dict)
         or type(event_at) is not int or not 0 < event_at <= now + 300 or event.get("account_id") != provider.merchant):
         raise BillingError("Invalid webhook payload.")
-    body_hash = hashlib.sha256(raw).hexdigest()
+    return event, hashlib.sha256(raw).hexdigest()
+
+
+def process_webhook(raw, signature, event_id, provider):
+    event, body_hash = verify_webhook(raw, signature, event_id, provider)
+    return process_verified_event(event, event_id, body_hash, provider)
+
+
+def process_verified_event(event, event_id, body_hash, provider):
+    now = entitlements.timestamp()
+    event_type, event_at, payload = event["event"], event["created_at"], event["payload"]
+    if event["account_id"] != provider.merchant:
+        raise BillingError("Webhook merchant does not match the configured test account.")
     if event_type in FINANCIAL_REVIEW:
         with get_connection() as db:
             if _record_event(db, event_id, body_hash, event_type, "manual_review", now):
+                record = _entity(payload, "refund") or _entity(payload, "dispute")
+                payment = record.get("payment_id", _entity(payload, "payment").get("id"))
+                provider_ref = record.get("id")
+                amount = record.get("amount")
+                currency = record.get("currency")
+                db.execute("""INSERT INTO financial_review_events
+                              (event_id,event_type,payment_ref,provider_ref,amount_minor,currency,received_at)
+                              VALUES (?,?,?,?,?,?,?)""",
+                           (event_id, event_type, payment if identifier(payment, "pay_") else None,
+                            provider_ref if any(identifier(provider_ref, prefix) for prefix in ("rfnd_", "disp_")) else None,
+                            amount if type(amount) is int and 0 <= amount <= 10**12 else None,
+                            currency if isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency) else None, now))
                 return "manual_review"
             previous = db.execute("SELECT body_hash FROM billing_webhook_events WHERE event_id = ?", (event_id,)).fetchone()
             if previous["body_hash"] != body_hash:

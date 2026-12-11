@@ -16,6 +16,12 @@ initial setup and verification.
 
 For Stage 8, [Billing](BILLING.md) documents the new schema and plan limits.
 The Oracle production Compose model keeps payment processing disabled.
+Stage 9 startup and feature gates are documented in
+[launch readiness](LAUNCH_READINESS.md) and [operations](OPERATIONS.md).
+Keep public web access, registration, LinkedIn connection, search indexing
+and public MCP networking closed until their respective gates are approved.
+The [production handoff](LAUNCH_READINESS.md#production-handoff) lists the
+ordered procedures and evidence required before inviting a pilot.
 
 ## 1. Create the account and VM manually
 

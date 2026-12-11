@@ -1,4 +1,4 @@
-# Stage 7 remote MCP
+# Remote MCP
 
 The remote endpoint uses the installed Python MCP SDK on stateless Streamable
 HTTP. Its Uvicorn process serves the protocol and adapts the existing Flask
@@ -14,20 +14,23 @@ available. [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2
   and authorization metadata is at `/.well-known/oauth-authorization-server`.
 - Register one predefined client per deployment, using the exact redirect URI
   supplied by the host. The server supports public clients using PKCE and
-  confidential clients using `client_secret_post`. CIMD and dynamic client
-  registration are intentionally unadvertised. OpenAI documents static
-  credentials for custom ChatGPT MCP connections and `client.mode: provided`
-  for public submissions. Verify the exact client configuration, workspace
-  permissions, and callback live.
+  confidential clients using `client_secret_post`. For ChatGPT, configure
+  the exact supported ChatGPT metadata-document client ID and matching
+  redirect from the MCP connection settings. The server pins these values
+  locally. Dynamic client registration and signed client assertions are
+  unavailable. Verify the workspace's actual authentication mode live.
 - OAuth uses authorization code with PKCE S256 and a browser consent screen.
   The client preserves its state and verifies it on return. The server binds
   a code to the issuer, resource, client, redirect URI and PKCE challenge.
   Code exchange consumes the two-minute code atomically. Access tokens are
-  opaque, stored as SHA-256 digests and valid for 30 minutes. The MCP
-  specification makes refresh tokens optional. When access expires, the next
-  request gets a bearer challenge and the client must restart OAuth. A current
-  SaaS browser session can skip password entry, but consent is required again.
-  Verify the reconnect experience in the target workspace before widening access.
+  opaque, stored as SHA-256 digests and valid for up to 30 minutes. Stage 9
+  also issues hashed rotating refresh tokens with seven-day inactivity and
+  30-day absolute limits by default. Replay revokes the family and associated
+  approvals. Renew consent after a terminal refresh error or a lost rotation
+  response. Client compatibility is still a live verification requirement.
+  If a client loses a successful response, replaying the old refresh token
+  revokes the entire family. Serialize refresh requests and restart consent
+  when recovery yields `invalid_grant`.
 - `linkedin:read` is required for tools. `linkedin:write` also permits
   requesting a browser approval. The browser requires an authenticated SaaS
   session, Flask CSRF protection, and an explicit confirmation. The approval
@@ -47,12 +50,14 @@ available. [MCP Streamable HTTP](https://modelcontextprotocol.io/specification/2
   Revocation and approval consumption are serialized per SaaS user. If
   consumption wins, the action may proceed through the existing dispatch
   checks. Revocation and cancellation cannot recall an already-authorized request.
-  MCP clients never receive stored LinkedIn credentials.
+  MCP clients never receive stored LinkedIn credentials. A bound OAuth client
+  can revoke an individual family at `POST /revoke`. LinkedIn connection
+  expiry requires an independent browser reconnection to LinkedIn.
 
 The SDK handles the OAuth protocol and the MCP transport. The application
 supplies storage, host/client constraints, OAuth metadata, and the browser
 authorization decisions. The service enforces request size and time limits,
-exact Host and Origin checks, and per-process request limits. IP limiting
+exact Host and Origin checks, and both burst and database-backed limits. IP limiting
 assumes requests arrive through the configured trusted proxy.
 [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) ·
 [OAuth security BCP](https://www.rfc-editor.org/rfc/rfc9700.html) ·

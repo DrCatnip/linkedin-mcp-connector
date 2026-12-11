@@ -5,8 +5,9 @@ from urllib.parse import urlsplit
 
 from flask import request
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 
-from config import ConfigurationError, load_config, log_level, postgres_url
+from config import ConfigurationError, load_config, log_level, postgres_url, web_server_settings
 from operational_health import log_event
 from saas_db import check_database_readiness
 from database import DATABASE_ERRORS
@@ -48,6 +49,17 @@ def configure_production(app, settings):
     return app
 
 
+def use_trusted_client_address(app, proxies):
+    original = app.wsgi_app
+    forwarded = ProxyFix(original, x_for=1, x_proto=0, x_host=0, x_port=0, x_prefix=0)
+
+    def route(environ, start_response):
+        handler = forwarded if environ.get("REMOTE_ADDR") in proxies else original
+        return handler(environ, start_response)
+
+    app.wsgi_app = route
+
+
 def create_app():
     settings = load_config()
     if settings["APP_ENV"] != "production":
@@ -57,6 +69,7 @@ def create_app():
     from web_app import app
 
     configured = configure_production(app, settings)
+    use_trusted_client_address(configured, set(web_server_settings()["forwarded_allow_ips"].split(",")))
     try:
         check_database_readiness()
     except (*DATABASE_ERRORS, RuntimeError):

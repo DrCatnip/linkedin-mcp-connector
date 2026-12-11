@@ -2,13 +2,18 @@
 
 from datetime import UTC, datetime
 from html import escape
+import os
 
 from flask import abort, redirect, request, url_for
 
 import billing
 import entitlements
+import payment_inbox
 from database import DATABASE_ERRORS
 from payment_provider import ProviderError, configured_provider
+from launch_web import metadata
+from operational_health import log_event
+import logging
 
 
 def money(amount, currency):
@@ -22,6 +27,21 @@ def money(amount, currency):
     whole, minor = divmod(amount, 10 ** digits)
     prefix = "₹" if currency == "INR" else currency + " "
     return f"{prefix}{whole:,}.{minor:0{digits}d}"
+
+
+def commercial_details():
+    tax = {
+        "inclusive": "Displayed prices include applicable tax.",
+        "exclusive": "Displayed prices exclude applicable tax.",
+        "pending": "Tax and invoice treatment are awaiting approval.",
+    }.get(os.getenv("BILLING_TAX_DISPLAY", "pending"), "Tax and invoice treatment are awaiting approval.")
+    contact = os.getenv("BILLING_SUPPORT_CONTACT", "")[:254]
+    merchant = os.getenv("BILLING_MERCHANT_NAME", "")[:180]
+    address = os.getenv("BILLING_ADDRESS_POLICY", "pending")
+    address_note = "Billing address requirements are awaiting review." if address == "pending" else (
+        "The approved checkout may request a billing address." if address == "provider" else ""
+    )
+    return "".join(f"<p>{escape(value)}</p>" for value in (tax, merchant, contact, address_note) if value)
 
 
 def register_billing(app, csrf, current_user, page, csrf_field):
@@ -49,7 +69,8 @@ def register_billing(app, csrf, current_user, page, csrf_field):
                 <li>{escape(history)}</li><li>ChatGPT MCP {'included' if plan.mcp_access else 'unavailable'}</li></ul>
                 {action}</section>"""
         mode = "Razorpay test mode. No real charges." if provider else "Proposed pricing. Payments are disabled."
-        return page("Pricing", f'<h1>Pricing</h1><p>{mode}</p>{table}<p><a href="/billing">View billing</a></p>')
+        return page("Pricing", f'<h1>Pricing</h1><p>{mode}</p>{commercial_details()}{table}<p><a href="/billing">View billing</a></p>',
+                    head=metadata("Pricing | Social Publisher", "/pricing"))
 
     @app.get("/billing")
     def billing_page():
@@ -63,7 +84,8 @@ def register_billing(app, csrf, current_user, page, csrf_field):
         rows = "".join(
             f'<li>{escape(entitlements.plans()[item["plan"]].name)} · '
             f'{escape(money(item["amount_minor"], item["currency"]))} · '
-            f'{datetime.fromtimestamp(item["received_at"], UTC):%Y-%m-%d} UTC</li>' for item in payments
+            f'{datetime.fromtimestamp(item["received_at"], UTC):%Y-%m-%d} UTC · '
+            f'{escape(item["payment_id"])}</li>' for item in payments
         )
         action = ""
         paid_date = (
@@ -86,7 +108,8 @@ def register_billing(app, csrf, current_user, page, csrf_field):
             <p>Pending schedules {usage["pending"]} of {usage["pending_limit"]}</p>
             <p>Usage resets {escape(usage["reset_at"])}</p>
             {paid_date}{action}<p><a href="/pricing">Compare plans</a> · <a href="/dashboard">Back to dashboard</a></p>
-            <h2>Payment history</h2>{f"<ul>{rows}</ul>" if rows else "<p>No payments recorded.</p>"}
+            <h2>Payment history</h2><p>Payment summary for your records. Tax invoices are currently unavailable.</p>
+            {f"<ul>{rows}</ul>" if rows else "<p>No payments recorded.</p>"}
         """)
 
     def error_page(error, status):
@@ -131,10 +154,11 @@ def register_billing(app, csrf, current_user, page, csrf_field):
             abort(404)
         request.max_content_length = 65_536
         try:
-            billing.process_webhook(request.get_data(cache=False), request.headers.get("X-Razorpay-Signature"),
-                                    request.headers.get("X-Razorpay-Event-Id"), provider)
+            payment_inbox.accept(request.get_data(cache=False), request.headers.get("X-Razorpay-Signature"),
+                                 request.headers.get("X-Razorpay-Event-Id"), provider)
         except billing.BillingError:
             return {"error": "invalid_event"}, 400
         except (ProviderError, *DATABASE_ERRORS):
+            log_event(app.logger, logging.WARNING, "payment_webhook_storage_unavailable")
             return {"error": "temporarily_unavailable"}, 503
         return "", 204

@@ -14,7 +14,7 @@ from alembic import command
 from alembic.config import Config
 from cryptography.fernet import Fernet
 from sqlalchemy import create_engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from config import postgres_url
 from database import runtime_engine
@@ -24,6 +24,8 @@ import saas_db as db
 import scheduling as jobs
 import mcp_store
 import entitlements
+from security_controls import AUTH_METHOD, delete_account, limit_allowed
+from werkzeug.security import generate_password_hash
 from test_web_app import web_app
 
 
@@ -75,15 +77,15 @@ class PostgresIntegrationTests(unittest.TestCase):
             jobs.Schedule(self.account, "Synthetic scheduled post", now + 60, "UTC"), now
         )[0]
 
-    def concurrently(self, operation):
+    def concurrently(self, operation, other=None):
         barrier = Barrier(2)
 
-        def synchronized_call():
+        def synchronized_call(call):
             barrier.wait(timeout=5)
-            return operation()
+            return call()
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            items = [executor.submit(synchronized_call) for _ in range(2)]
+            items = [executor.submit(synchronized_call, call) for call in (operation, other or operation)]
             return [item.result(timeout=10) for item in items]
 
     def test_migration_readiness_and_ownership_constraints(self):
@@ -158,6 +160,108 @@ class PostgresIntegrationTests(unittest.TestCase):
         self.assertEqual(db.get_post_for_user(self.owner, post)["post_text"], "Earlier checkpoint")
         db.check_database_readiness()
         self.assertIsNone(db.get_post_for_user(self.other, post))
+
+    def test_refresh_rotation_and_rate_limits_serialize_across_connections(self):
+        client = "synthetic-client"
+        issuer = "https://publisher.example.test"
+        resource = issuer + "/mcp"
+        tag = mcp_store.begin_authorization(client, issuer + "/callback", None, "synthetic", issuer, resource, "linkedin:read")
+        code, _ = mcp_store.approve_authorization(tag, self.owner)
+        _, refresh, _, _ = mcp_store.exchange_code(code, client, issuer, resource, (3600, 7200))
+        original = mcp_store.load_refresh(refresh, client, issuer, resource)
+        with patch.object(mcp_store, "_issue_family_pair", side_effect=SQLAlchemyError("Synthetic write failure")):
+            with self.assertRaises(SQLAlchemyError):
+                mcp_store.rotate_refresh(refresh, client, issuer, resource, self.owner, ["linkedin:read"], 3600)
+        persisted = mcp_store.load_refresh(refresh, client, issuer, resource)
+        self.assertIsNone(persisted["used_at"])
+        self.assertEqual(persisted["absolute_until"], original["absolute_until"])
+        pairs = self.concurrently(lambda: mcp_store.rotate_refresh(refresh, client, issuer, resource, self.owner,
+                                                                    ["linkedin:read"], 3600))
+        winner = next(pair for pair in pairs if pair is not None)
+        self.assertEqual(sum(pair is not None for pair in pairs), 1)
+        self.assertIsNone(mcp_store.load_token(winner[0], client, issuer, resource))
+        self.assertIsNone(mcp_store.load_refresh(winner[1], client, issuer, resource))
+        allowed = self.concurrently(lambda: limit_allowed("synthetic-key", "example", "synthetic-user", 1, 60, at=100))
+        self.assertCountEqual(allowed, [True, False])
+
+    def test_deletion_prevents_postgres_worker_dispatch_and_removes_credentials(self):
+        password = "synthetic-delete-password"
+        with db.get_connection() as connection:
+            connection.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                               (generate_password_hash(password, method=AUTH_METHOD), self.owner))
+        post = self.schedule()
+        claim = jobs.claim_due_post(160, 30)
+        self.assertIsNotNone(claim)
+        deleted, _ = self.concurrently(lambda: delete_account(self.owner, password),
+                                        lambda: jobs.authorize_scheduled_dispatch(claim, lambda: 161, 60))
+        self.assertEqual(deleted, "deleted")
+        self.assertIsNone(jobs.authorize_scheduled_dispatch(claim, lambda: 161, 60))
+        self.assertIsNone(jobs.get_scheduled_post(self.owner, post))
+        self.assertEqual(db.get_connections_for_user(self.owner), [])
+        self.assertEqual(len(db.get_connections_for_user(self.other)), 1)
+
+    def test_deletion_serializes_with_browser_dispatch_and_mcp_rotation(self):
+        password = "synthetic-delete-password"
+        with db.get_connection() as connection:
+            for owner in (self.owner, self.other):
+                connection.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                                   (generate_password_hash(password, method=AUTH_METHOD), owner))
+        issuer = "https://publisher.example.test"
+        resource = issuer + "/mcp"
+        client = "synthetic-client"
+        tag = mcp_store.begin_authorization(client, issuer + "/callback", None, "synthetic", issuer, resource,
+                                            "linkedin:read linkedin:write")
+        code, _ = mcp_store.approve_authorization(tag, self.owner)
+        token, refresh, _, _ = mcp_store.exchange_code(code, client, issuer, resource, (3600, 7200))
+        proposal = mcp_store.create_approval(self.owner, token, str(uuid4()), "publish",
+                                             {"connection_id": self.account, "text": "Synthetic"})
+        def rotate_and_consume():
+            issued = mcp_store.rotate_refresh(refresh, client, issuer, resource, self.owner,
+                                               ["linkedin:read", "linkedin:write"], 3600)
+            mcp_store.consume_approval(self.owner, proposal["approval_id"])
+            return issued
+        deleted, successor = self.concurrently(lambda: delete_account(self.owner, password), rotate_and_consume)
+        self.assertEqual(deleted, "deleted")
+        self.assertIsNone(mcp_store.consume_approval(self.owner, proposal["approval_id"]))
+        self.assertIsNone(mcp_store.load_refresh(refresh, client, issuer, resource))
+        if successor is not None:
+            self.assertIsNone(mcp_store.load_token(successor[0], client, issuer, resource))
+            self.assertIsNone(mcp_store.load_refresh(successor[1], client, issuer, resource))
+        post, _ = db.get_or_create_post_submission(self.other, self.other_account, "Synthetic", str(uuid4()))
+        deleted, _ = self.concurrently(lambda: delete_account(self.other, password),
+                                       lambda: db.authorize_post_dispatch(post["id"], self.other))
+        self.assertEqual(deleted, "deleted")
+        self.assertIsNone(db.authorize_post_dispatch(post["id"], self.other))
+
+    def test_deletion_and_payment_reconciliation_preserve_late_capture_for_review(self):
+        import billing
+        import payment_inbox
+        from payment_provider import configured_provider
+        from test_billing import PROVIDER_ENV, checkout, signed_event
+
+        password = "synthetic-delete-password"
+        with patch.dict(os.environ, PROVIDER_ENV):
+            provider = configured_provider()
+            reference = checkout(provider, self.owner)
+            with db.get_connection() as connection:
+                connection.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                                   (generate_password_hash(password, method=AUTH_METHOD), self.owner))
+                connection.execute("UPDATE billing_subscriptions SET state = 'cancelled' WHERE id = ?", (reference,))
+            raw, signature, entity = signed_event(provider, reference)
+            deleted, _ = self.concurrently(lambda: delete_account(self.owner, password),
+                                          lambda: payment_inbox.accept(raw, signature, "pg-race-payment", provider))
+            with patch.object(provider, "get_subscription", return_value=entity):
+                processed = self.concurrently(lambda: payment_inbox.process_one(provider))
+            self.assertEqual(processed.count(True), 1)
+        with db.get_connection() as connection:
+            queue = connection.execute("SELECT state FROM payment_event_inbox WHERE event_id = 'pg-race-payment'").fetchone()
+            if deleted == "deleted":
+                self.assertEqual(queue["state"], "review")
+                self.assertIsNone(db.get_user_by_id(self.owner))
+            else:
+                self.assertEqual(deleted, "subscription_open")
+                self.assertEqual(queue["state"], "done")
+                self.assertEqual(len(billing.billing_details(self.owner)[2]), 1)
 
     def test_mcp_code_and_approval_claims_are_atomic(self):
         issuer = "https://publisher.example.test"

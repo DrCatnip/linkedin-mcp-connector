@@ -89,6 +89,10 @@ class RemoteMCPTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["access_token"]
 
+    def refresh(self, token, **overrides):
+        return self.client.post("/token", data={"grant_type": "refresh_token", "client_id": SETTINGS.client_id,
+                                               "refresh_token": token, **overrides})
+
     def rpc(self, method, token=None, params=None, **headers):
         request_headers = {**MCP_HEADERS, "MCP-Protocol-Version": "2025-11-25", **headers}
         if token:
@@ -119,7 +123,7 @@ class RemoteMCPTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/list", "bogus").status_code, 401)
         metadata = self.client.get("/.well-known/oauth-authorization-server").json()
         self.assertEqual(metadata["code_challenge_methods_supported"], ["S256"])
-        self.assertEqual(metadata["grant_types_supported"], ["authorization_code"])
+        self.assertEqual(metadata["grant_types_supported"], ["authorization_code", "refresh_token"])
         token = self.token()
         init = self.rpc("initialize", token, {"protocolVersion": "2025-11-25", "capabilities": {},
                                              "clientInfo": {"name": "synthetic", "version": "1"}})
@@ -132,6 +136,159 @@ class RemoteMCPTests(unittest.TestCase):
         self.assertTrue(next(t for t in tools if t["name"] == "preview_linkedin_post")["annotations"]["readOnlyHint"])
         self.assertTrue(next(t for t in tools if t["name"] == "publish_linkedin_post")["annotations"]["openWorldHint"])
         self.assertEqual(self.tool(token, "preview_linkedin_post", {"text": "synthetic"})["status"], "preview")
+
+    def test_refresh_after_access_expiry_and_replay_revokes_approvals(self):
+        tokens = self.exchange(self.code()).json()
+        first = tokens["refresh_token"]
+        with db.get_connection() as conn:
+            conn.execute("UPDATE mcp_access_tokens SET expires_at = 0 WHERE token_hash = ?",
+                         (store.digest(tokens["access_token"]),))
+            row = conn.execute("SELECT token_hash FROM mcp_refresh_tokens").fetchone()
+            self.assertEqual(row["token_hash"], store.digest(first))
+        self.assertEqual(self.rpc("tools/list", tokens["access_token"]).status_code, 401)
+        rotated = self.refresh(first)
+        self.assertEqual(rotated.status_code, 200, rotated.text)
+        new = rotated.json()
+        self.assertNotEqual(new["refresh_token"], first)
+        self.assertEqual(new["scope"], tokens["scope"])
+        approval = self.approval(new["access_token"], "publish_linkedin_post", connection_id=self.connection, text="Synthetic")
+        self.assertEqual(self.refresh(first).json(), {"error": "invalid_grant"})
+        self.assertEqual(self.refresh(new["refresh_token"]).status_code, 400)
+        self.assertEqual(self.rpc("tools/list", new["access_token"]).status_code, 401)
+        self.assertEqual(self.browser.get(approval).status_code, 404)
+
+    def test_refresh_binding_concurrency_and_absolute_expiry(self):
+        tokens = self.exchange(self.code()).json()
+        first = tokens["refresh_token"]
+        self.assertEqual(self.refresh(first, resource="https://different.example.test/mcp").status_code, 400)
+        self.assertGreaterEqual(self.refresh(first, client_id="other-client").status_code, 400)
+        self.assertEqual(self.refresh(first, scope="billing:write").status_code, 400)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(self.refresh, (first, first)))
+        self.assertCountEqual([result.status_code for result in results], (200, 400))
+        granted = next(result.json() for result in results if result.status_code == 200)
+        self.assertEqual(self.rpc("tools/list", granted["access_token"]).status_code, 401)
+        second = self.exchange(self.code()).json()
+        second_refresh = second["refresh_token"]
+        original = store.load_refresh(second_refresh, SETTINGS.client_id, SETTINGS.issuer, SETTINGS.resource)
+        with patch.object(store, "now", return_value=original["idle_until"]):
+            self.assertEqual(self.refresh(second_refresh).status_code, 400)
+        day_later = original["idle_until"] - SETTINGS.refresh_idle + 86400
+        with patch.object(store, "now", return_value=day_later):
+            renewed = self.refresh(second_refresh).json()["refresh_token"]
+            current = store.load_refresh(renewed, SETTINGS.client_id, SETTINGS.issuer, SETTINGS.resource)
+            self.assertGreater(current["idle_until"], original["idle_until"])
+            self.assertEqual(current["absolute_until"], original["absolute_until"])
+        with db.get_connection() as conn:
+            conn.execute("UPDATE mcp_refresh_families SET absolute_until = 0")
+        self.assertEqual(self.refresh(renewed).status_code, 400)
+        store.maintenance()
+        with db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) AS count FROM mcp_refresh_tokens").fetchone()["count"], 0)
+
+    def test_client_revocation_and_browser_revocation_revoke_refresh(self):
+        one = self.exchange(self.code()).json()
+        two = self.exchange(self.code()).json()
+        response = self.client.post("/revoke", data={
+            "client_id": SETTINGS.client_id, "token": one["refresh_token"], "token_type_hint": "refresh_token",
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.refresh(one["refresh_token"]).status_code, 400)
+        self.assertEqual(self.rpc("tools/list", two["access_token"]).status_code, 200)
+        path = "/integrations/mcp"
+        self.assertEqual(self.browser.post(path, data={"csrf_token": self.csrf(self.browser, path)}).status_code, 303)
+        self.assertEqual(self.refresh(two["refresh_token"]).status_code, 400)
+
+    def test_directory_mode_omits_subscription_tool_and_upgrade_links(self):
+        from dataclasses import replace
+
+        self.app = create_remote_app(web_app.app, replace(SETTINGS, directory_safe=True))
+        self.client = self.enterContext(TestClient(self.app, base_url=SETTINGS.issuer, follow_redirects=False))
+        self.browser = TestClient(self.app, base_url=SETTINGS.issuer, follow_redirects=False)
+        with patch.dict(os.environ, {"BILLING_PLANS_JSON": '{"free":{"posts":0}}'}):
+            token = self.token()
+            tools = self.rpc("tools/list", token).json()["result"]["tools"]
+            self.assertNotIn("get_subscription_status", {tool["name"] for tool in tools})
+            self.assertNotIn("pricing", str(tools))
+            self.assertEqual(self.tool(token, "get_dashboard_url")["dashboard_url"], SETTINGS.issuer + "/integrations/mcp")
+            self.assertNotIn('href="/pricing"', self.browser.get("/dashboard").text)
+            self.assertEqual(self.browser.get("/pricing").status_code, 200)
+            result = self.tool(token, "publish_linkedin_post", {
+                "connection_id": self.connection, "text": "Limit", "submission_id": str(uuid4()),
+            })
+        self.assertEqual(result["status"], "limit_reached")
+        self.assertNotIn("upgrade_url", result["usage"])
+        self.assertNotIn("plan", result["usage"])
+
+    def test_local_launch_demo(self):
+        import billing
+        import operator_tools
+        import payment_inbox
+        import scheduling
+        from operational_health import write_heartbeat
+        from payment_provider import RazorpayTest, configured_provider
+        from test_billing import PROVIDER_ENV, checkout, signed_event
+
+        password = "synthetic-signup-password"
+        result = self.browser.post("/signup", data={"csrf_token": self.csrf(self.browser, "/signup"),
+                                                    "email": "launch@example.test", "password": password})
+        self.assertEqual(result.status_code, 302)
+        owner = db.get_user_by_email("launch@example.test")["id"]
+        self.assertEqual(billing.summary(owner)["plan"], "free")
+        db.save_connection(owner, "launch-member", "Synthetic member", None, "demo-private-token", 3600)
+        connection = db.get_connections_for_user(owner)[0]["id"]
+        first = self.exchange(self.code()).json()
+        with db.get_connection() as conn:
+            conn.execute("UPDATE mcp_access_tokens SET expires_at = 0 WHERE token_hash = ?", (store.digest(first["access_token"]),))
+        self.assertEqual(self.rpc("tools/list", first["access_token"]).status_code, 401)
+        refreshed = self.refresh(first["refresh_token"])
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(self.refresh(first["refresh_token"]).status_code, 400)
+        token = self.token()
+        self.assertEqual(self.tool(token, "preview_linkedin_post", {"text": "Launch preview"})["status"], "preview")
+        action = self.approval(token, "publish_linkedin_post", connection_id=connection, text="Launch preview")
+        with patch.object(web_app, "publish_text_post_for_member", return_value="mocked-launch") as publish:
+            self.assertEqual(self.confirm(action).status_code, 302)
+            publish.assert_called_once()
+        now = store.now()
+        post, _ = scheduling.create_scheduled_post(owner, str(uuid4()),
+                                                    scheduling.Schedule(connection, "Pending demo", now + 60, "UTC"), now)
+        with patch.dict(os.environ, PROVIDER_ENV):
+            provider = configured_provider()
+            reference = checkout(provider, owner)
+            raw, signature, entity = signed_event(provider, reference)
+            self.assertEqual(self.client.post("/billing/webhooks/razorpay", content=raw, headers={
+                "X-Razorpay-Signature": signature, "X-Razorpay-Event-Id": "launch-charge",
+            }).status_code, 204)
+            with patch.object(RazorpayTest, "get_subscription", return_value=entity):
+                self.assertTrue(payment_inbox.process_one(provider))
+                raw, signature, _ = signed_event(provider, reference, kind="subscription.cancelled")
+                billing.process_webhook(raw, signature, "launch-cancel", provider)
+            self.assertIn("299.00", self.browser.get("/billing").text)
+        export = self.browser.post("/account/export", data={"csrf_token": self.csrf(self.browser, "/account")})
+        self.assertEqual(export.status_code, 200)
+        self.assertEqual(export.json()["account"][0]["email"], "launch@example.test")
+        self.assertNotIn("demo-private-token", export.text)
+        self.assertNotIn("password_hash", export.text)
+        self.assertNotIn(first["refresh_token"], export.text)
+        result = self.browser.post("/account/delete", data={"confirmation": "DELETE", "password": password,
+                                                           "csrf_token": self.csrf(self.browser, "/account")})
+        self.assertEqual(result.status_code, 303, result.text)
+        self.assertEqual(self.rpc("tools/list", token).status_code, 401)
+        self.assertIsNone(scheduling.get_scheduled_post(owner, post))
+        self.assertIsNone(scheduling.claim_due_post(now + 60, 30))
+        self.assertEqual(db.get_connections_for_user(owner), [])
+        self.assertEqual(db.get_connections_for_user(self.other)[0]["id"], self.other_connection)
+        with db.get_connection() as conn:
+            retained = conn.execute("SELECT amount_minor FROM retained_financial_records").fetchone()
+            self.assertEqual(retained["amount_minor"], 29900)
+        disk = Path(os.environ["DATABASE_PATH"]).parent
+        heartbeat = disk / "synthetic-heartbeat"
+        write_heartbeat(heartbeat)
+        with patch.dict(os.environ, {"WORKER_HEARTBEAT_PATH": str(heartbeat)}):
+            status = operator_tools.report(disk=disk)
+        self.assertTrue(status["database_ready"])
+        self.assertTrue(status["worker_heartbeat"])
 
     def test_current_protocol_and_body_limits(self):
         token = self.token()
@@ -326,6 +483,7 @@ class RemoteMCPTests(unittest.TestCase):
 
     def test_commercial_demo_shared_limit_verified_upgrade_and_cancellation(self):
         import billing
+        import payment_inbox
         from payment_provider import RazorpayTest, configured_provider
         from test_billing import PROVIDER_ENV, signed_event
 
@@ -375,6 +533,7 @@ class RemoteMCPTests(unittest.TestCase):
             for _ in range(2):
                 response = self.client.post("/billing/webhooks/razorpay", content=raw, headers=headers)
                 self.assertEqual(response.status_code, 204, response.text)
+            self.assertTrue(payment_inbox.process_one(provider))
         self.assertEqual(self.tool(token, "get_subscription_status")["posts_remaining"], 99)
         self.assertEqual(len(billing.billing_details(self.owner)[2]), 1)
         with patch.object(RazorpayTest, "cancel", return_value=entity):
