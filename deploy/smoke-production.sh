@@ -132,6 +132,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import sys
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from psycopg import OperationalError
@@ -141,6 +142,15 @@ from config import postgres_url
 from werkzeug.security import generate_password_hash
 import psycopg
 
+
+def report_probe_failure(kind, _error, traceback):
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    print(f"::error file=deploy/smoke-production.sh::Native Python probe failed at input line {traceback.tb_lineno} ({kind.__name__}).",
+          file=sys.stderr)
+
+
+sys.excepthook = report_probe_failure
 hostname = "publisher.example.test"
 assert os.getuid() != 0
 assert not Path("/app/deploy").exists()
@@ -173,7 +183,7 @@ assert status == 200 and loads(body) == {"status": "ok"}
 status, body = request("/health/ready")
 assert status == 200 and loads(body) == {"status": "ready"}
 assert request("/", {"X-Forwarded-Proto": "http", "Forwarded": "proto=http"})[0] == 200
-assert request("/redirect?code=ci-oauth-query-sentinel&state=synthetic")[0] in (302, 400)
+assert request("/redirect?code=ci-oauth-query-sentinel&state=synthetic")[0] == 404
 assert request("/health/live?secret=ci-access-query-sentinel", {"Cookie": "ci-cookie-sentinel"})[0] == 200
 status, body = request("/.well-known/oauth-protected-resource/mcp")
 assert status == 200 and loads(body)["resource"] == f"https://{hostname}/mcp"
