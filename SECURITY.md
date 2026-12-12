@@ -98,8 +98,10 @@ security review below.
 The clearance file is a JSON object with `approval_reference` (the actual
 owner decision and associated review reference), `expires_at_utc` (UTC
 `YYYY-MM-DDTHH:MM:SSZ`), and an `images` object with keys `application`,
-`postgresql` and `caddy`. Each value is the exact `sha256:...` image ID
-from the verified audit and `docker image inspect`. An unsigned local
+`postgresql` and `caddy`. Each value is the exact `sha256:...` Docker
+image ID from the verified native audit and local `docker image inspect`.
+Docker can report the index digest for a pulled multi-architecture image.
+Verify the VM architecture against the native review. An unsigned local
 record relies on the operator and host access controls. Keep it outside
 Git and omit credentials.
 

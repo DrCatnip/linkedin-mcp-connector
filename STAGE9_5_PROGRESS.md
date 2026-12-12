@@ -9,7 +9,7 @@ production clearance.
 
 The digests below are multi-architecture index digests, with native
 `linux/amd64` and `linux/arm64` manifests verified in the official registry.
-CI records the built image configuration digest for each native runtime
+CI records Docker's image ID for each native runtime
 image separately in `images.tsv`.
 
 | Service | Official base | Immutable index digest |

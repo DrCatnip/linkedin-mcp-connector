@@ -36,7 +36,6 @@ install_scanner syft 1.57.2 "$syft_sha"
 "$scratch/grype" db update
 export GRYPE_DB_AUTO_UPDATE=false
 "$scratch/grype" db status -o json > "$output/grype-database.json"
-printf '::notice title=Grype database %s::%s\n' "$architecture" "$(jq -c 'del(.path)' "$output/grype-database.json")"
 date -u +%FT%TZ > "$output/scanned-at-utc.txt"
 
 # The historical workflow retained counts in annotations, but no raw reports.
@@ -59,7 +58,6 @@ audit_image() {
     image_id=$(docker image inspect --format '{{.Id}}' "$image")
     test "$image_arch" = "$architecture"
     printf '%s\t%s\t%s\t%s\n' "$label" "$image" "$image_arch" "$image_id" >> "$output/images.tsv"
-    printf '::notice title=Audited image %s %s::%s\n' "$architecture" "$label" "$image_id"
     docker save "$image" -o "$scratch/image.tar"
     "$scratch/syft" scan "docker-archive:$scratch/image.tar" \
         -o "syft-json=$scratch/catalog.json" -o "cyclonedx-json=$output/$label.cdx.json"
@@ -68,7 +66,7 @@ audit_image() {
     rm -f -- "$scratch/image.tar" "$scratch/catalog.json"
 }
 
-printf 'scan\treference\tarchitecture\timage_config_digest\n' > "$output/images.tsv"
+printf 'scan\treference\tarchitecture\tdocker_image_id\n' > "$output/images.tsv"
 audit_image baseline-application linkedin-publisher:reconstructed-stage9
 audit_image baseline-postgresql "$baseline_db"
 audit_image baseline-caddy "$baseline_caddy"

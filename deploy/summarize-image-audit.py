@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -66,23 +67,34 @@ def review(directory, architecture):
     with (directory / "summary.json").open("w", encoding="utf-8") as output:
         json.dump(summary, output, indent=2, sort_keys=True)
         output.write("\n")
+    details = []
     for name, image in summary.items():
         unique = image["unique_ids_by_severity"]
-        details = json.dumps(image["matches"], sort_keys=True)
-        print(f"::notice title=Image audit {architecture} {name}::{details} "
-              f"(unique Critical {len(unique['Critical'])}, High {len(unique['High'])})")
+        message = (f"{json.dumps(image['matches'], sort_keys=True)} "
+                   f"(unique Critical {len(unique['Critical'])}, High {len(unique['High'])})")
+        print(f"::notice title=Image audit {architecture} {name}::{message}")
+        details.append(f"{name}: {message}")
+    db = json.loads((directory / "grype-database.json").read_text(encoding="utf-8"))
+    print(f"::notice title=Grype DB {architecture}::{db['built']}")
+    images = (directory / "images.tsv").read_text(encoding="utf-8").splitlines()
+    for line in images[1:]:
+        name, _, _, image_id = line.split("\t")
         if name.startswith("final-"):
-            for severity, identifiers in unique.items():
-                for offset in range(0, len(identifiers), 14):
-                    group = ", ".join(identifiers[offset:offset + 14])
-                    print(f"::notice title={architecture} {name} {severity}::{group}")
-    for name in summary:
-        if name.startswith("final-"):
-            packages = sorted({f"{row[3]} {row[4]} {row[6]} -> {row[8] or row[7]}"
-                               for row in findings if row[1] == name})
-            for offset in range(0, len(packages), 8):
-                group = " | ".join(packages[offset:offset + 8])
-                print(f"::notice title={architecture} {name} package review::{group}")
+            print(f"::notice title=Audited image {architecture} {name}::{image_id}")
+
+    # GitHub limits annotations per step. Keep the full final package list in
+    # the public job summary and all baseline/final details in the artifacts.
+    job_summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if job_summary:
+        final_findings = sorted({" | ".join((row[1], *row[2:5], row[6], row[7], row[8]))
+                                 for row in findings if row[1].startswith("final-")})
+        with Path(job_summary).open("a", encoding="utf-8") as output:
+            output.write(f"## Production image audit for linux/{architecture}\n\n")
+            output.write(f"Grype database built {db['built']}.\n\n")
+            output.write("```text\n" + "\n".join((*details, "", *images)) + "\n```\n\n")
+            output.write("### Final Critical and High package matches\n\n```text\n")
+            output.write("Image | Severity | ID | Package | Installed | Fix state | Fixed versions\n")
+            output.write("\n".join(final_findings) + "\n```\n")
 
 
 if __name__ == "__main__":
