@@ -248,3 +248,11 @@ run the migration with the deployment role, confirm the provider-specific proxy
 and health routing, test backup restoration, and complete an approved OAuth
 smoke test. Put login and signup rate limits at the edge before public exposure.
 The worker does not automatically refresh LinkedIn access tokens.
+
+## Frontend packaging
+
+Build the repository Dockerfile with the repository root as context. The pinned multi-architecture Node builder installs the frontend lock with lifecycle scripts disabled and builds /build/static/ui. The Python runtime receives templates and compiled assets, including the font and icon notices. Its entry point, worker and database roles are unchanged. The local Python-only workflow requires npm ci and build from frontend before launch.
+
+No additional Caddy path is public. The existing protected web route also handles /static/ui. The native smoke script checks CSS and JS through Caddy. Rebuild, audit, and clear the exact image IDs on both architectures before deployment. Historical decisions do not cover this image. No CI run, release or provisioning is implied.
+
+For rollback select the complete prior application revision bf1f8dae97817e3474d3eb52db1270013df2816e in a separate checkout or use a previously approved immutable image through the existing release process. Keep the database and gates unchanged. Do not mix a shell and assets from different releases. There is no frontend schema migration.

@@ -22,3 +22,9 @@
 **/*.agekey
 **/*.dump
 deploy/
+
+frontend/node_modules/
+frontend/qa/
+frontend/test-results/
+frontend/playwright-report/
+static/ui/

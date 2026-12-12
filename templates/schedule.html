@@ -1,0 +1,6 @@
+{% from 'studio.html' import studio %}
+<a class="back" href="/dashboard?view=queue">Schedule</a>
+<h1>{{title}}</h1>
+{% if error %}<p class="notice notice-error" role="alert">{{error}}</p>{% endif %}
+{% if accounts %}{{ studio(limit,accounts,values=values,editing=editing,submission=submission,timing=timing) }}
+{% else %}<p>Connect a LinkedIn account before choosing a schedule.</p><a href="/connect/linkedin">Connect LinkedIn</a>{% endif %}

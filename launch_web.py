@@ -4,7 +4,8 @@ from html import escape
 from os import getenv
 from urllib.parse import urlsplit
 
-from flask import abort, current_app, request, Response
+from linkedin_client import MAX_POST_LENGTH
+from flask import render_template, abort, current_app, request, Response
 
 from security_controls import enabled, indexing_enabled
 
@@ -32,38 +33,12 @@ def metadata(title, path):
 
 
 def landing(page):
-    signup = ('<a class="button" href="/signup">Create a Free account</a>'
-              if registration_open() else '<p>Registration is currently closed.</p>')
     mcp = ("An approved private MCP client can prepare posts and schedules. You confirm each action on this site."
            if current_app.config.get("REMOTE_MCP") else
            "ChatGPT connection is available in approved private configurations. It is disabled in this environment.")
-    return page("LinkedIn publishing", f"""
-        <header><a href="/" aria-label="Social Publisher home"><strong>Social Publisher</strong></a></header>
-        <section aria-labelledby="publish-title" style="padding:clamp(24px,6vw,68px) 0;max-width:690px">
-          <h1 id="publish-title" style="font-size:clamp(2rem,5vw,3.5rem);line-height:1.08">Turn a draft into a LinkedIn post you’ve approved</h1>
-          <p>Connect your LinkedIn profile, review the exact text, and choose to publish now or schedule it.</p>
-          {signup} <a class="button secondary" href="/login">Log in</a>
-        </section>
-        <section aria-labelledby="workflow"><h2 id="workflow">How publishing works</h2>
-          <ol><li>Connect your personal LinkedIn profile through LinkedIn.</li>
-              <li>Preview the post and confirm its text and publishing time.</li>
-              <li>Follow the result in your dashboard and view your remaining allowance.</li></ol>
-        </section>
-        <section aria-labelledby="integration"><h2 id="integration">ChatGPT and private MCP</h2><p>{mcp}</p></section>
-        <section aria-labelledby="plans"><h2 id="plans">Plans and publishing limits</h2>
-          <p>Free access requires no payment details. Proposed paid plans and their limits are listed on the pricing page.</p>
-          <a href="/pricing">View plans</a>
-        </section>
-        <section aria-labelledby="privacy"><h2 id="privacy">Your connections and data</h2>
-          <p>LinkedIn credentials are encrypted in storage. Account settings let you export your data, revoke MCP access through the integration settings, and request deletion.</p>
-        </section>
-        <section aria-labelledby="questions"><h2 id="questions">Frequently asked questions</h2>
-          <details><summary>Can I post to an organization page?</summary><p>Social Publisher currently publishes text to connected personal profiles.</p></details>
-          <details><summary>What if the publishing result is uncertain?</summary><p>Check your LinkedIn profile before submitting the post again.</p></details>
-          <details><summary>What if my LinkedIn connection expires?</summary><p>Reconnect LinkedIn in the dashboard. Check scheduled posts that became due while disconnected.</p></details>
-        </section>
-        <footer style="margin-top:32px"><a href="/onboarding">Onboarding and troubleshooting</a></footer>
-    """, head=metadata("LinkedIn publishing | Social Publisher", "/"))
+    content = render_template("home.html", mcp=mcp, signup=registration_open(), limit=MAX_POST_LENGTH)
+    return page("LinkedIn publishing", content, layout="landing",
+                head=metadata("LinkedIn publishing | Social Publisher", "/"))
 
 
 def register_launch_pages(app, page):

@@ -114,3 +114,11 @@ Git and omit credentials.
 [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) ·
 [OAuth token revocation](https://www.rfc-editor.org/rfc/rfc7009) ·
 [OpenAI OAuth guidance](https://developers.openai.com/plugins/build/auth)
+
+## Browser interface
+
+The production bundle contains no runtime credentials or environment configuration. Only the theme preference is kept in browser storage. Form content stays in the document until submission. Existing cookies, CSRF validation, rate limits, server-side approval, ownership, entitlements and submission identifiers remain authoritative. The HTML rate-limit response preserves status and retry headers. Other clients retain the JSON error.
+
+Keep the nonce-only script policy. Jinja autoescapes data. The shell trusts only existing server-constructed escaped fragments. Never mark raw member text or provider fields as trusted. Browser previews use textContent. Keep synthetic captures, local profiles, test results, installed packages, and temporary server state outside releases. Review the npm lock and static notices with each upgrade. Re-run the full image clearance procedure on any runtime image change.
+
+The LinkedIn consent page permits the exact LinkedIn authorization endpoint in `form-action` because Chromium checks that directive on the redirect from the consent POST. Other pages retain same-origin form submissions. The consent POST still requires CSRF validation, and the OAuth callback still validates the state and initiating session.

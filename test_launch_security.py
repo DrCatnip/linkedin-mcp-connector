@@ -122,6 +122,18 @@ class LaunchSecurityTests(unittest.TestCase):
         self.assertEqual(db.get_connections_for_user(other)[0]["name"], "Private account")
         self.assertEqual(billing.summary(self.owner)["plan"], "free")
 
+    def test_html_rate_limit_preserves_status_retry_and_security_headers(self):
+        token = self.csrf(self.client, "/login")
+        with patch("security_controls.limit_allowed", return_value=False):
+            response = self.client.post("/login", data={"csrf_token": token}, headers={"Accept": "text/html"})
+            self.assertEqual(response.status_code, 429)
+            self.assertIn(b"Too many requests", response.data)
+            self.assertEqual(response.headers["Retry-After"], "900")
+            self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+            api = self.client.post("/login", data={"csrf_token": token}, headers={"Accept": "application/json"})
+            self.assertEqual(api.status_code, 429)
+            self.assertEqual(api.json, {"error": "rate_limited"})
+
     def test_production_landing_draft_and_index_gates(self):
         with patch.dict(web_app.app.config, {"APP_ENV": "production", "LINKEDIN_REDIRECT_URI": "https://publisher.example.test/redirect"}):
             with patch.dict(os.environ, {"PUBLIC_REGISTRATION": "false", "PUBLIC_INDEXING": "false"}):
@@ -169,7 +181,15 @@ class LaunchSecurityTests(unittest.TestCase):
     def test_linkedin_connection_requires_disclosed_csrf_protected_consent(self):
         self.assertEqual(self.login(self.client).status_code, 302)
         path = "/connect/linkedin"
-        self.assertIn(b"remov", self.client.get(path).data)
+        consent = self.client.get(path)
+        self.assertIn(b"remov", consent.data)
+        self.assertIn(
+            "form-action 'self' https://www.linkedin.com/oauth/v2/authorization;",
+            consent.headers["Content-Security-Policy"],
+        )
+        account = self.client.get("/account")
+        self.assertIn("form-action 'self';", account.headers["Content-Security-Policy"])
+        self.assertNotIn("www.linkedin.com", account.headers["Content-Security-Policy"])
         self.assertEqual(self.client.post(path, data={"consent": "yes"}).status_code, 400)
         csrf = self.csrf(self.client, path)
         self.assertEqual(self.client.post(path, data={"csrf_token": csrf}).status_code, 400)

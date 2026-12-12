@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1500 620" preserveAspectRatio="none">
+<defs>
+<pattern id="lines" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(38)"><path d="M0 0v5" stroke="#fff" opacity=".5" stroke-width="1.6"/></pattern>
+<pattern id="dots" width="4" height="4" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".85" fill="#fff" opacity=".4"/></pattern>
+<path id="ridge" d="M0 135 Q80 192 160 188 T440 270 L1020 310 Q1260 180 1370 190 T1500 125V620H0Z"/>
+<path id="mid" d="M0 300 Q80 276 125 236 T335 185 L1270 380 Q1395 352 1500 239V620H0Z"/>
+<path id="fore" d="M0 365 Q132 326 259 470 T850 516 L1190 400 Q1340 260 1500 365V620H0Z"/>
+</defs>
+<circle cx="1350" cy="117" r="58" fill="#f4bb76"/>
+<path fill="#c4d7f8" d="M0 70Q60 70 240 214L1250 243Q1360 140 1500 84V620H0Z"/>
+<use href="#ridge" fill="#82a7eb"/><use href="#ridge" fill="url(#dots)"/>
+<use href="#mid" fill="#4779d8"/><use href="#mid" fill="url(#lines)"/>
+<use href="#fore" fill="#224fc0"/><use href="#fore" fill="url(#dots)"/>
+<path fill="#12398e" d="M0 445Q120 405 315 515T998 556Q1360 527 1500 410V620H0Z"/>
+</svg>

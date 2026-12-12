@@ -1,0 +1,73 @@
+{% from 'studio.html' import studio %}
+<div class="row page-heading"><h1>{{title}}</h1>
+{% if view in ('queue','overview') and accounts %}<a class="button {{ 'secondary' if view=='overview' }}" href="/schedule"><i data-lucide="calendar-clock"></i>Schedule a post</a>{% endif %}</div>
+{% for category,message in get_flashed_messages(with_categories=true) %}<div class="notice notice-{{category}}" role="status">{{message}}</div>{% endfor %}
+{% if view=='overview' and attention %}<p class="notice">Review recent publishing issues in <a href="/dashboard?view=history">History</a>. For uncertain results, check LinkedIn before submitting again.</p>{% endif %}
+{% if view in ('write','overview') %}
+{% if accounts %}
+{% if view=='overview' %}<details class="quick"><summary><i data-lucide="pen-line"></i> Write a post</summary>{% endif %}
+{{ studio(limit,accounts,submission=submission,timing=timing) }}
+{% if view=='overview' %}</details>{% endif %}
+{% else %}<section class="panel welcome"><h2>Connect your LinkedIn profile</h2><p>Start with a personal profile. You’ll review the exact text and choose when it goes out.</p><a class="button" href="/connect/linkedin">Connect LinkedIn</a></section>{% endif %}
+{% endif %}
+{% if view=='overview' %}<div class="overview-grid"><div>{% endif %}
+{% if view in ('overview','queue') %}
+{% if view=='queue' %}
+<section class="panel calendar"><div class="row"><h2>Week of publication</h2><div class="actions">
+<button class="icon" id="earlier" aria-label="Previous week"><i data-lucide="chevron-left"></i></button>
+<button class="secondary" id="today">Today</button>
+{% if upcoming %}<button class="secondary" id="up-next">Next post</button>{% endif %}<button class="icon" id="later-week" aria-label="Next week"><i data-lucide="chevron-right"></i></button></div></div>
+<p class="meta" id="range" aria-live="polite"></p><p class="muted">Each post uses its chosen local time zone. Select an entry to see its details.</p><div id="week"></div></section>{% endif %}
+<section class="panel"><div class="row"><h2>Upcoming posts</h2>{% if view=='overview' %}<a href="/dashboard?view=queue">Calendar</a>{% endif %}</div>
+{% for post in upcoming %}
+{% set due=local_datetime(post.scheduled_at,post.schedule_timezone) %}
+<article id="post-{{post.id}}" tabindex="-1" data-due="{{due.date()}}" data-hour="{{due.strftime('%H:%M')}}">
+<div class="row"><span class="status">{{ 'Retry scheduled' if post.status=='scheduled' and post.attempt_count else states[post.status] }}</span><time>{{due.strftime('%d %b %Y · %H:%M')}} {{post.schedule_timezone}}</time></div>
+<p class="post-text">{{post.post_text}}</p>
+<p class="muted">{{ (post.account_name or 'LinkedIn member') if post.connection_id else 'LinkedIn account disconnected' }} · Post #{{post.id}}</p>
+{% if post.attempt_count %}{{schedule_timing(post)|safe}}{% endif %}
+{% if editable(post) %}<div class="actions"><a class="button secondary" href="{{url_for('edit_schedule',post_id=post.id)}}">Edit</a>
+<form method="post" action="{{url_for('cancel_schedule',post_id=post.id)}}">{{csrf_field()}}<button class="danger">Cancel schedule</button></form></div>{% endif %}
+</article>
+{% else %}<p class="muted">No upcoming posts. Choose a time when you’re ready to publish.</p>{% endfor %}
+</section>{% endif %}
+{% if view in ('overview','history') %}
+<section class="panel ledger">
+<div class="row"><h2>{{'Recent activity' if view=='overview' else 'Publishing history'}}</h2>{% if view=='overview' %}<a href="/dashboard?view=history">View history</a>{% endif %}</div>
+{% if view=='history' and history %}<p class="muted">Search the latest 50 attempts available on your plan. Dates use the creation time in UTC.</p>
+<div id="filters"><label>Search posts<input id="query" type="search"></label><label>Status<select id="status"><option value="">All statuses</option>{% for state in history|map(attribute='status')|unique %}<option value="{{state}}">{{state|replace('_',' ')|capitalize}}</option>{% endfor %}</select></label><label>Created on<input id="day" type="date"></label></div>
+<div class="row"><span id="results" role="status"></span><div class="actions"><button class="icon" id="prev" aria-label="Previous page"><i data-lucide="chevron-left"></i></button><button class="icon" id="next" aria-label="Next page"><i data-lucide="chevron-right"></i></button></div></div>{% endif %}
+{% for post in history %}
+<article data-status="{{post.status}}" data-date="{{(post.created_at|string)[:10]}}">
+<div class="row"><span class="status {{post.status}}">{{post.status|replace('_',' ')|capitalize}}</span><time>{{(post.created_at|string)[:16]}} UTC</time></div>
+<p class="post-text">{{post.post_text}}</p>
+{% if post.error_message %}<p class="notice">{{post.error_message}}</p>{% endif %}
+{% if post.status in ('pending_dispatch','publishing','uncertain') %}<p class="notice">Check LinkedIn before submitting again.</p>{% endif %}
+<details><summary>Attempt #{{post.id}}</summary>
+{% if post.scheduled_at is not none %}{{schedule_timing(post)|safe}}{% endif %}
+{% if post.published_at %}<p>Published {{(post.published_at|string)[:16]}} UTC</p>{% endif %}
+{% if post.linkedin_post_id %}<p>LinkedIn post ID: {{post.linkedin_post_id}}</p>{% endif %}
+</details></article>
+{% else %}<p class="muted">Your published posts will appear here.</p>{% endfor %}
+</section>{% endif %}
+{% if view=='overview' %}</div><div>
+<section class="panel"><h2>LinkedIn</h2>
+{% for a in accounts %}<strong>{{a.name or 'LinkedIn member'}}</strong><p class="{{ 'error' if expired(a) else 'ok' }}">{{'Reconnect required' if expired(a) else 'Connected'}}</p>{% else %}<p>Disconnected</p>{% endfor %}
+<a href="/dashboard?view=integrations">Manage connections</a></section>
+<section class="panel"><h2>{{ 'Usage' if directory else usage.plan.title()+' plan' }}</h2>
+<progress aria-label="Posts used" max="{{usage.posts_limit}}" value="{{usage.posts_limit-usage.posts_remaining}}"></progress>
+<p>{{usage.posts_remaining}} posts remaining</p><p>{{usage.pending}} of {{usage.pending_limit}} scheduled</p>
+{% if not directory %}<a href="/billing">Billing and usage</a>{% endif %}</section></div></div>{% endif %}
+{% if view=='integrations' %}
+<section class="panel"><h2>LinkedIn profiles</h2>
+{% for a in accounts %}<article><strong>{{a.name or 'LinkedIn member'}}</strong> {{a.linkedin_email or ''}}
+<p class="muted">Connected {{(a.connected_at|string)[:16]}} UTC</p>
+{% if expired(a) %}<p class="notice">Authorization expired. Reconnect before posting.</p>{% endif %}
+<form method="post" action="/disconnect/{{a.id}}">{{csrf_field()}}<button class="danger">Disconnect</button></form></article>
+{% else %}<p>No LinkedIn accounts connected yet.</p>{% endfor %}
+<p>Disconnecting cannot recall an already authorized post.</p>
+<a class="button" href="/connect/linkedin">{{'Connect or reconnect LinkedIn' if accounts else 'Connect LinkedIn'}}</a></section>
+<section class="panel"><h2>ChatGPT and MCP</h2>
+{% if mcp %}<p>In your approved private client, configure the MCP endpoint and authorize access. Review publishing requests here before they run.</p><a href="/integrations/mcp">Manage ChatGPT and MCP access</a>
+{% else %}<p>Private MCP access is disabled in this environment.</p>{% endif %}</section>
+{% endif %}

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }} - Social Publisher</title>
+{{ head }}
+<script nonce="{{ nonce }}">try { const t=localStorage.getItem('sp-theme'); if(['light','dark'].includes(t))document.documentElement.dataset.theme=t } catch {}</script>
+<link rel="stylesheet" referrerpolicy="no-referrer" href="/static/ui/app.css">
+<script referrerpolicy="no-referrer" defer nonce="{{ nonce }}" src="/static/ui/app.js"></script>
+</head>
+{% macro brand() -%}
+<a class="brand" href="/" aria-label="Social Publisher home"><svg aria-hidden="true" width="32" height="32" viewBox="0 0 32 32"><path fill="currentColor" d="M1 12 31 1l-9 30-7-11 11-14L11 18zM11 21l4 3-5 5z"/></svg>Social Publisher</a>
+{%- endmacro %}
+{% macro theme() %}<button type="button" class="icon theme" aria-label="Change theme" title="Change theme"><i data-lucide="sun-moon"></i></button>{% endmacro %}
+<body class="{{ 'workspace' if owner else 'public' }} {{ request.endpoint }}">
+<a class="skip" href="#main">Skip to content</a>
+{% if owner %}
+<aside>
+<div class="row">{{ brand() }}<button type="button" id="menu" class="icon" aria-label="Menu" aria-expanded="false" aria-controls="rail"><i data-lucide="menu"></i></button></div>
+<div id="rail">
+<a class="button new" href="/dashboard?view=write"><i data-lucide="square-pen"></i>Write post</a>
+<nav aria-label="Workspace">
+{% for key,label,icon,url in [
+('overview','Overview','layout-dashboard','/dashboard'),
+('write','Post studio','pen-line','/dashboard?view=write'),
+('queue','Schedule','calendar-days','/dashboard?view=queue'),
+('history','History','history','/dashboard?view=history'),
+('integrations','Integrations','blocks','/dashboard?view=integrations'),
+('billing','Billing','credit-card','/billing'),
+('account','Settings','settings','/account')] %}
+{% if key!='billing' or not directory %}
+<a href="{{url}}" {% if active==key %}aria-current="page"{% endif %}><i data-lucide="{{icon}}"></i>{{label}}</a>
+{% endif %}{% endfor %}
+</nav>
+<div class="foot"><a href="/onboarding"><i data-lucide="circle-help"></i>Publishing help</a>
+<div class="row"><span class="identity">{{ owner.email }}</span>{{ theme() }}</div>
+<form method="post" action="/logout">{{ csrf_field() }}<button class="link"><i data-lucide="log-out"></i>Log out</button></form></div>
+</div>
+</aside>
+{% else %}
+<header class="mast">{{ brand() }}
+<nav id="product-links" aria-label="Product"><a href="/#product">Product</a><a href="/#workflow">How it works</a><a href="/pricing">Pricing</a><a href="/#privacy">Security</a><a href="/#questions">FAQ</a></nav>
+<div class="row">{{ theme() }}<a class="signin" href="/login">Log in</a>{% if signup and request.endpoint!='signup' %}<a class="button" href="/signup">Get started</a>{% endif %}<button type="button" class="icon public-menu" aria-label="Menu" aria-expanded="false" aria-controls="product-links"><i data-lucide="menu"></i></button></div>
+</header>
+{% endif %}
+<main id="main" class="{{ layout }}">{{ content }}</main>
+<dialog aria-labelledby="dialog-title"><form method="dialog">
+<h2 id="dialog-title">Confirm action</h2><p id="reason"></p><div class="proof"></div>
+<div class="actions"><button value="cancel" class="secondary" autofocus>Go back</button><button value="yes">Confirm</button></div>
+</form></dialog>
+</body></html>

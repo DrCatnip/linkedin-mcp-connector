@@ -69,8 +69,8 @@ def register_billing(app, csrf, current_user, page, csrf_field):
                 <li>{escape(history)}</li><li>ChatGPT MCP {'included' if plan.mcp_access else 'unavailable'}</li></ul>
                 {action}</section>"""
         mode = "Razorpay test mode. No real charges." if provider else "Proposed pricing. Payments are disabled."
-        return page("Pricing", f'<h1>Pricing</h1><p>{mode}</p>{commercial_details()}{table}<p><a href="/billing">View billing</a></p>',
-                    head=metadata("Pricing | Social Publisher", "/pricing"))
+        return page("Pricing", f'<h1>Pricing</h1><p>{mode}</p>{commercial_details()}<div class="plans">{table}</div><p><a href="/billing">View billing</a></p>',
+                    layout="reader comparison", head=metadata("Pricing | Social Publisher", "/pricing"))
 
     @app.get("/billing")
     def billing_page():
@@ -82,10 +82,10 @@ def register_billing(app, csrf, current_user, page, csrf_field):
         price = ((current["amount_minor"], current["currency"]) if usage["plan"] != "free"
                  else (plan.price_minor, plan.currency))
         rows = "".join(
-            f'<li>{escape(entitlements.plans()[item["plan"]].name)} · '
-            f'{escape(money(item["amount_minor"], item["currency"]))} · '
-            f'{datetime.fromtimestamp(item["received_at"], UTC):%Y-%m-%d} UTC · '
-            f'{escape(item["payment_id"])}</li>' for item in payments
+            f'<tr><td>{escape(entitlements.plans()[item["plan"]].name)}</td>'
+            f'<td>{escape(money(item["amount_minor"], item["currency"]))}</td>'
+            f'<td>{datetime.fromtimestamp(item["received_at"], UTC):%Y-%m-%d} UTC</td>'
+            f'<td><code>{escape(item["payment_id"])}</code></td></tr>' for item in payments
         )
         action = ""
         paid_date = (
@@ -97,19 +97,27 @@ def register_billing(app, csrf, current_user, page, csrf_field):
             if current["cancel_requested"]:
                 action = "<p>Cancellation requested. Provider confirmation may take time.</p>"
             elif current["provider_id"]:
-                action = f'<p>Cancellation stops future renewals. Verified paid access continues through its paid period.</p><form method="post" action="/billing/cancel">{csrf_field()}<button>Cancel test subscription or checkout</button></form>'
+                action = f'<p>Cancellation stops future renewals. Verified paid access continues through its paid period.</p><form method="post" action="/billing/cancel">{csrf_field()}<button class="danger">Cancel test subscription or checkout</button></form>'
             elif current["state"] == "pending_payment":
                 action = "<p>Checkout is awaiting provider reconciliation. Contact the operator before retrying.</p>"
+        history = (
+            '<table><caption>Recorded payments</caption><thead><tr><th scope="col">Plan</th>'
+            '<th scope="col">Amount</th><th scope="col">Received</th><th scope="col">Payment ID</th>'
+            f'</tr></thead><tbody>{rows}</tbody></table>' if rows else "<p>No payments recorded.</p>"
+        )
         return page("Billing", f"""
             <h1>Billing</h1><p>{'Test mode. No real charges.' if mode else 'Payments disabled.'}</p>
-            <p>Plan <strong>{escape(plan.name)}</strong> · {escape(usage["status"].replace("_", " "))}</p>
-            <p>Monthly price {escape(money(*price))}</p>
+            <section class="panel subscription"><div class="row"><h2>{escape(plan.name)} plan</h2>
+            <span class="status">{escape(usage["status"].replace("_", " ").capitalize())}</span></div>
+            <p><strong>{escape(money(*price))}</strong> per month</p>
+            <progress aria-label="Posts used" max="{usage['posts_limit']}" value="{usage['posts_limit']-usage['posts_remaining']}"></progress>
             <p>Publishing allowance {usage["posts_remaining"]} remaining of {usage["posts_limit"]}</p>
+            <progress aria-label="Pending schedules" max="{usage['pending_limit']}" value="{usage['pending']}"></progress>
             <p>Pending schedules {usage["pending"]} of {usage["pending_limit"]}</p>
             <p>Usage resets {escape(usage["reset_at"])}</p>
-            {paid_date}{action}<p><a href="/pricing">Compare plans</a> · <a href="/dashboard">Back to dashboard</a></p>
+            {paid_date}</section>{action}<p><a href="/pricing">Compare plans</a> · <a href="/dashboard">Back to dashboard</a></p>
             <h2>Payment history</h2><p>Payment summary for your records. Tax invoices are currently unavailable.</p>
-            {f"<ul>{rows}</ul>" if rows else "<p>No payments recorded.</p>"}
+            {history}
         """)
 
     def error_page(error, status):

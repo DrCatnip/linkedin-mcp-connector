@@ -296,6 +296,9 @@ assert status == 302
 consent = urlsplit(authorization["Location"]).path
 assert consent.startswith("/integrations/mcp/consent/")
 assert browser(consent)[0] == 302
+for asset in ("/static/ui/app.css", "/static/ui/app.js"):
+    status, data, _ = browser(asset)
+    assert status == 200 and len(data) > 1000
 status, body, _ = browser("/login")
 assert status == 200
 status, _, headers = browser("/login", {"csrf_token": csrf(body), "email": email, "password": password})

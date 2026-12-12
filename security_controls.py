@@ -7,6 +7,7 @@ import logging
 import os
 import secrets
 from datetime import date, datetime
+from html import escape
 from ipaddress import ip_address
 from time import time
 
@@ -19,6 +20,8 @@ from config import bounded_setting
 from database import is_postgres
 from operational_health import log_event
 from saas_db import get_connection
+
+LINKEDIN_AUTHORIZATION_URL = "https://www.linkedin.com/oauth/v2/authorization"
 
 DAY = 86400
 EXPORT_POSTS = 250
@@ -211,13 +214,29 @@ def register_account_controls(app, current_user, page, csrf_field):
 
     @app.after_request
     def private_responses(response):
+        if (response.status_code == 429 and request.endpoint in ROUTE_LIMITS
+                and request.accept_mimetypes.best == "text/html" and response.is_json
+                and response.get_json(silent=True) == {"error": "rate_limited"}):
+            wait = escape(response.headers.get("Retry-After", "900"))
+            response.set_data(page("Please wait", f"""
+                <h1>Too many requests</h1>
+                <p role="alert">Wait {wait} seconds before trying again.</p>
+                <a href="/">Go back to Social Publisher</a>"""))
+            response.mimetype = "text/html"
+            response.headers["Cache-Control"] = "no-store"
+            response.vary.add("Accept")
         if not indexing_enabled() or request.endpoint not in ("home", "pricing", "robots", "sitemap"):
             response.headers["X-Robots-Tag"] = "noindex, nofollow"
         if request.path.startswith(("/account", "/billing")) or session.get("user_id"):
             response.headers["Cache-Control"] = "no-store"
         if response.mimetype == "text/html":
+            # Chromium applies form-action to the redirect from the consent POST.
+            form_action = "'self'"
+            if request.endpoint == "connect_linkedin" and request.method == "GET" and response.status_code == 200:
+                form_action += f" {LINKEDIN_AUTHORIZATION_URL}"
             response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+                f"form-action {form_action}; "
                 f"script-src 'nonce-{csp_nonce()}'; style-src 'self' 'unsafe-inline'"
             )
             response.headers.setdefault("X-Frame-Options", "DENY")
@@ -226,9 +245,16 @@ def register_account_controls(app, current_user, page, csrf_field):
 
     @app.get("/account")
     def account():
-        if current_user() is None:
+        owner = current_user()
+        if owner is None:
             return redirect(url_for("login"))
         return page("Account settings", f"""<h1>Account settings</h1>
+            <p>{escape(owner["email"])}</p>
+            <fieldset class="choice"><legend>Appearance on this device</legend>
+            <label><input type="radio" name="appearance" value="system">System</label>
+            <label><input type="radio" name="appearance" value="light">Light</label>
+            <label><input type="radio" name="appearance" value="dark">Dark</label></fieldset>
+            <a href="/dashboard?view=integrations">Manage connected accounts and clients</a>
             <h2>Change password</h2>
             <form method="post" action="/account/password">{csrf_field()}
               <label>Current password <input type="password" name="old" autocomplete="current-password" required></label>
@@ -249,7 +275,7 @@ def register_account_controls(app, current_user, page, csrf_field):
             <form method="post" action="/account/delete">{csrf_field()}
               <label>Current password <input type="password" name="password" autocomplete="current-password" required></label>
               <label>Type DELETE <input name="confirmation" required autocomplete="off"></label>
-              <button>Delete account permanently</button>
+              <button class="danger">Delete account permanently</button>
             </form>""")
 
     @app.post("/account/password")

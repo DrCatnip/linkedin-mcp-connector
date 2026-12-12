@@ -1,0 +1,21 @@
+{% from 'studio.html' import studio %}
+<section class="hero">
+<h1>Write with clarity.<br>Publish with intention.</h1>
+<p>Write, preview and schedule LinkedIn posts in one workspace. You decide what goes live, even when you start in ChatGPT.</p>
+<div class="actions">{% if signup %}<a href="/signup" class="button">Start writing for free <i data-lucide="arrow-right"></i></a>{% else %}<a href="/login" class="button">Log in</a><span>Registration is currently closed.</span>{% endif %}
+<a href="#product" class="secondary button">Try the editor</a></div>
+</section>
+<div class="landscape"><div id="product">{{ studio(limit,example=true) }}</div></div>
+<div class="story">
+<section id="workflow"><h2>From first line to published post</h2>
+<ol><li><b>Connect a personal profile</b><p>Choose which LinkedIn account will publish your post.</p></li>
+<li><b>Write and review</b><p>Check the wording in a live preview. Confirm the exact text before it leaves your workspace.</p></li>
+<li><b>Choose a time</b><p>Publish now or schedule in your time zone. Follow the result in your publishing history.</p></li></ol></section>
+<section><h2>Review before sending</h2><div><p>For example, if you approve a Tuesday post for 9 AM, it appears in your queue as scheduled. Check History for the result after that time.</p><p>If the result is uncertain, check LinkedIn before posting again.</p></div></section>
+<section><h2>ChatGPT and private MCP</h2><p>{{mcp}}</p></section>
+<section><h2>Plans and publishing limits</h2><p>Free access requires no payment details. See current allowances and checkout availability on the <a href="/pricing">pricing page</a>.</p></section>
+<section id="privacy"><h2>Control your connections</h2><p>LinkedIn access tokens are encrypted in storage. Disconnect a profile, revoke MCP access, export your data or request deletion from your workspace.</p></section>
+<section id="questions"><h2>Frequently asked questions</h2><div>
+{% for question,answer in [('Can I post to an organization page?', 'Social Publisher supports text posts on personal profiles only.'),('What if the result is uncertain?', 'Check your LinkedIn profile before submitting again.'),('What if my connection expires?', 'Reconnect from Integrations. Review posts that came due while disconnected.')] %}
+<details><summary>{{question}}</summary><p>{{answer}}</p></details>{% endfor %}</div></section>
+<footer class="row"><strong>Social Publisher</strong><a href="/onboarding">Setup and troubleshooting</a></footer></div>

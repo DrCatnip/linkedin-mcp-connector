@@ -1,6 +1,7 @@
 import logging
 import os
 import secrets
+from datetime import UTC, datetime
 from html import escape
 from time import time
 from urllib.parse import urlencode
@@ -14,8 +15,8 @@ from flask import (
     Flask,
     abort,
     flash,
-    get_flashed_messages,
     redirect,
+    render_template,
     request,
     session,
     url_for,
@@ -32,7 +33,7 @@ from entitlements import LimitReached
 from operational_health import log_event
 from remote_dashboard import register_dashboard as register_remote_dashboard
 from security_controls import (
-    AUTH_METHOD, DUMMY_HASH, csp_nonce, enabled, limit_allowed, password_matches, password_valid,
+    AUTH_METHOD, DUMMY_HASH, LINKEDIN_AUTHORIZATION_URL, csp_nonce, enabled, limit_allowed, password_matches, password_valid,
     register_account_controls, revoke_browser_sessions,
 )
 from launch_web import landing, register_launch_pages, registration_open
@@ -77,7 +78,7 @@ app.config.from_mapping(load_config())
 
 csrf = CSRFProtect(app)
 
-AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
+AUTH_URL = LINKEDIN_AUTHORIZATION_URL
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
 USERINFO_URL = "https://api.linkedin.com/v2/userinfo"
 
@@ -95,127 +96,19 @@ def csrf_field():
 app.jinja_env.globals["csrf_field"] = csrf_field
 
 
-def page(title, content, *, head=""):
-    return f"""
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport"
-              content="width=device-width, initial-scale=1.0">
-        <title>{escape(title)} - Social Publisher</title>
-        {head}
-        <style>
-            * {{ box-sizing: border-box; }}
-            body {{
-                font-family: Arial, sans-serif;
-                background: #f3f6fb;
-                margin: 0;
-                padding: 35px 15px;
-                color: #172033;
-            }}
-            .card {{
-                background: white;
-                width: 100%;
-                max-width: 980px;
-                margin: 30px auto;
-                padding: 32px;
-                border-radius: 16px;
-                box-shadow: 0 8px 30px rgba(0,0,0,.07);
-            }}
-            h1 {{ color: #1d4ed8; }}
-            label {{
-                display: block;
-                margin: 16px 0 6px;
-                font-weight: bold;
-            }}
-            input {{
-                width: 100%;
-                padding: 12px;
-                border: 1px solid #ccd3df;
-                border-radius: 7px;
-            }}
-            select, textarea {{
-                width: 100%;
-                padding: 12px;
-                border: 1px solid #ccd3df;
-                border-radius: 7px;
-                font: inherit;
-            }}
-            textarea {{
-                min-height: 180px;
-                resize: vertical;
-            }}
-            input[type="checkbox"] {{ width: auto; }}
-            button, .button {{
-                display: inline-block;
-                border: 0;
-                background: #0a66c2;
-                color: white;
-                padding: 12px 18px;
-                border-radius: 7px;
-                text-decoration: none;
-                cursor: pointer;
-                margin-top: 16px;
-                font-weight: bold;
-            }}
-            .secondary {{
-                background: #475569;
-            }}
-            .danger {{
-                background: #b91c1c;
-            }}
-            .muted {{ color: #64748b; }}
-            .connection {{
-                border: 1px solid #e2e8f0;
-                padding: 16px;
-                border-radius: 10px;
-                margin: 14px 0;
-            }}
-            .inline {{ display: inline; }}
-            .composer-grid {{
-                display: grid;
-                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-                gap: 20px;
-                align-items: start;
-                margin-top: 20px;
-            }}
-            .post-preview {{
-                min-height: 180px;
-                padding: 16px;
-                border: 1px solid #e2e8f0;
-                border-radius: 10px;
-                background: #f8fafc;
-                white-space: pre-wrap;
-                overflow-wrap: anywhere;
-            }}
-            .post-text {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
-            .notice {{
-                padding: 12px 16px;
-                border-radius: 8px;
-                margin: 16px 0;
-            }}
-            .notice-success {{ background: #dcfce7; color: #166534; }}
-            .notice-error {{ background: #fee2e2; color: #991b1b; }}
-            .notice-warning {{ background: #fef3c7; color: #92400e; }}
-            .history-item {{
-                border-top: 1px solid #e2e8f0;
-                padding: 18px 0;
-            }}
-            .status {{ font-weight: bold; text-transform: capitalize; }}
-            @media (max-width: 680px) {{
-                .card {{ padding: 22px; }}
-                .composer-grid {{ grid-template-columns: 1fr; }}
-            }}
-        </style>
-    </head>
-    <body>
-        <main class="card">
-            {content}
-        </main>
-    </body>
-    </html>
-    """
+def page(title, content, *, head="", layout="reader", owner=None, view=None):
+    owner = owner or current_user()
+    settings = app.config.get("REMOTE_MCP")
+    active = view or {
+        "new_schedule": "queue", "edit_schedule": "queue", "connect_linkedin": "integrations",
+        "mcp_dashboard": "integrations", "billing_page": "billing", "pricing": "billing",
+    }.get(request.endpoint, request.endpoint)
+    # Only server-generated, escaped HTML fragments cross this boundary.
+    return render_template(
+        "shell.html", title=title, content=Markup(content), head=Markup(head), nonce=csp_nonce(),
+        owner=owner, active=active, layout=layout, signup=registration_open(),
+        directory=settings is not None and settings.directory_safe,
+    )
 
 
 def current_user():
@@ -301,17 +194,17 @@ def signup():
 
     content = f"""
         <h1>Create your account</h1>
-        <p>Start on the Free plan without payment details.</p>
-        <p>{escape(error)}</p>
+        <p>Start on the Free plan without payment details. Choose a password of 12 to 128 characters.</p>
+        {f'<p class="notice notice-error" role="alert">{escape(error)}</p>' if error else ""}
 
         <form method="POST">
             { csrf_field() }
-            <label>Email</label>
-            <input type="email" name="email"
+            <label for="email">Email</label>
+            <input id="email" type="email" name="email"
                    autocomplete="email" required>
 
-            <label>Password</label>
-            <input type="password" name="password"
+            <label for="password">Password</label>
+            <input id="password" type="password" name="password"
                    autocomplete="new-password"
                    minlength="12" maxlength="128" required>
 
@@ -354,17 +247,17 @@ def login():
         error = "Email or password is incorrect."
 
     content = f"""
-        <h1>Log in</h1>
-        <p>{escape(error)}</p>
+        <h1>Log in</h1><p>Return to your publishing workspace.</p>
+        {f'<p class="notice notice-error" role="alert">{escape(error)}</p>' if error else ""}
 
         <form method="POST">
             { csrf_field() }
-            <label>Email</label>
-            <input type="email" name="email"
+            <label for="email">Email</label>
+            <input id="email" type="email" name="email"
                    autocomplete="email" required>
 
-            <label>Password</label>
-            <input type="password" name="password"
+            <label for="password">Password</label>
+            <input id="password" type="password" name="password"
                    autocomplete="current-password" required>
 
             <button type="submit">Log in</button>
@@ -373,6 +266,7 @@ def login():
         {'<p>New here? <a href="/signup">Create an account</a></p>' if registration_open() else ''}
     """
 
+    content += '<small>Self-service password recovery is unavailable.</small>'
     return page("Log in", content)
 
 
@@ -392,196 +286,36 @@ def dashboard():
     if not user:
         return redirect(url_for("login"))
 
-    connections = get_connections_for_user(user["id"])
-
-    connection_html = ""
-    connection_options = ""
-
-    if connections:
-        for connection in connections:
-            name = escape(connection["name"] or "LinkedIn member")
-            email = escape(connection["linkedin_email"] or "")
-            connected_at = escape(str(connection["connected_at"]))
-            connection_options += (
-                f'<option value="{connection["id"]}">{name}'
-                f'{(" - " + email) if email else ""}</option>'
-            )
-
-            connection_html += f"""
-                <div class="connection">
-                    <strong>{name}</strong>
-                    <p>{email}</p>
-                    <p class="muted">Connected: {connected_at}</p>
-
-                    <form method="POST" action="/disconnect/{connection['id']}">
-                        { csrf_field() }
-                        <button class="danger" type="submit">
-                            Disconnect
-                        </button>
-                    </form>
-                </div>
-            """
-    else:
-        connection_html = """
-            <p>No LinkedIn accounts connected yet.</p>
-        """
-
-    if connections:
-        composer_html = f"""
-            <section aria-labelledby="composer-heading">
-                <h2 id="composer-heading">Create a LinkedIn post</h2>
-                <p class="muted">Write, review your preview, then confirm to publish.</p>
-                <form method="POST" action="/publish" id="publish-form">
-                    { csrf_field() }
-                    <input type="hidden" name="submission_id" value="{uuid4()}">
-                    <label for="connection-id">Publish from</label>
-                    <select id="connection-id" name="connection_id" required>
-                        {connection_options}
-                    </select>
-
-                    <label for="post-text">Post text</label>
-                    <textarea id="post-text" name="text" required
-                              aria-describedby="character-count"></textarea>
-                    <p id="character-count" class="muted">0 / {MAX_POST_LENGTH} characters</p>
-
-                    <div class="composer-grid">
-                        <div>
-                            <h3>Preview</h3>
-                            <div id="post-preview" class="post-preview"
-                                 aria-live="polite">Your post preview will appear here.</div>
-                        </div>
-                        <div>
-                            <p class="muted">Review the preview before publishing.
-                               LinkedIn may not allow a published post to be recalled.</p>
-                            <input type="hidden" name="confirm_publish"
-                                   id="confirm-publish" value="">
-                            <button type="submit">Publish to LinkedIn</button>
-                        </div>
-                    </div>
-                </form>
-            </section>
-            <script nonce="{csp_nonce()}">
-                (function () {{
-                    const form = document.getElementById("publish-form");
-                    const textarea = document.getElementById("post-text");
-                    const preview = document.getElementById("post-preview");
-                    const count = document.getElementById("character-count");
-                    const confirmation = document.getElementById("confirm-publish");
-                    const publishButton = form.querySelector('button[type="submit"]');
-
-                    function updatePreview() {{
-                        const text = textarea.value;
-                        const characterCount = Array.from(text).length;
-                        preview.textContent = text || "Your post preview will appear here.";
-                        count.textContent = characterCount + " / {MAX_POST_LENGTH} characters";
-                        count.classList.toggle(
-                            "notice-error",
-                            characterCount > {MAX_POST_LENGTH}
-                        );
-                    }}
-
-                    textarea.addEventListener("input", updatePreview);
-                    form.addEventListener("submit", function (event) {{
-                        if (!textarea.value.trim()) {{
-                            event.preventDefault();
-                            textarea.focus();
-                            return;
-                        }}
-                        if (Array.from(textarea.value).length > {MAX_POST_LENGTH}) {{
-                            event.preventDefault();
-                            window.alert("Posts must be {MAX_POST_LENGTH} characters or fewer.");
-                            return;
-                        }}
-                        if (!window.confirm("Publish this post to the selected LinkedIn account?")) {{
-                            event.preventDefault();
-                            return;
-                        }}
-                        confirmation.value = "yes";
-                        publishButton.disabled = true;
-                        publishButton.textContent = "Publishing...";
-                    }});
-                }})();
-            </script>
-        """
-    else:
-        composer_html = """
-            <section>
-                <h2>Create a LinkedIn post</h2>
-                <p class="muted">Connect a LinkedIn account before composing a post.</p>
-            </section>
-        """
-
-    messages_html = "".join(
-        f'<div class="notice notice-{escape(category)}" role="status">'
-        f'{escape(message)}</div>'
-        for category, message in get_flashed_messages(with_categories=True)
-    )
-    usage = billing.summary(user["id"])
+    titles = {
+        "overview": "Overview", "write": "Post studio", "queue": "Schedule",
+        "history": "History", "integrations": "Integrations",
+    }
+    view = request.args.get("view", "overview")
+    if view not in titles:
+        abort(404)
+    uid = user["id"]
     settings = app.config.get("REMOTE_MCP")
-    directory_safe = settings is not None and settings.directory_safe
-    commercial_links = "" if directory_safe else '<a href="/billing">Billing and usage</a> · <a href="/pricing">Compare plans</a>'
-    plan_label = "" if directory_safe else f'{escape(usage["plan"].title())} plan · '
+    history = get_posts_for_user(uid, include_upcoming=False) if view in ("overview", "history") else []
+    content = render_template(
+        "dashboard.html", title=titles[view], view=view, accounts=get_connections_for_user(uid),
+        submission=str(uuid4()), limit=MAX_POST_LENGTH, timing=timing_fields({}),
+        history=history, usage=billing.summary(uid) if view == "overview" else None,
+        attention=any(row["status"] in ("failed", "uncertain", "pending_dispatch", "publishing") for row in history),
+        upcoming=get_upcoming_posts(uid) if view in ("overview", "queue") else [],
+        states={"scheduled": "Scheduled", "claimed": "Preparing to publish", "publishing": "Publishing outcome pending"},
+        editable=schedule_is_editable, schedule_timing=schedule_timing, local_datetime=local_datetime,
+        directory=settings is not None and settings.directory_safe, mcp=settings, expired=expired_connection,
+    )
+    return page(titles[view], content, owner=user, view=view, layout="desk")
 
-    history_html = ""
-    for post in get_posts_for_user(user["id"], include_upcoming=False):
-        status = escape(post["status"].replace("_", " "))
-        post_text = escape(post["post_text"])
-        created_at = escape(str(post["created_at"]))
-        published_at = escape(str(post["published_at"] or ""))
-        post_id = escape(post["linkedin_post_id"] or "")
-        error_message = escape(post["error_message"] or "")
-        unresolved = post["status"] in ("pending_dispatch", "publishing")
-        history_html += f"""
-            <article class="history-item">
-                <p class="status">{status}</p>
-                <p class="post-text">{post_text}</p>
-                <p class="muted">Attempt #{post["id"]} · {created_at}</p>
-                {schedule_timing(post) if post["scheduled_at"] is not None else ""}
-                {f'<p class="muted">Published: {published_at}</p>' if published_at else ""}
-                {f'<p class="muted">LinkedIn post ID: {post_id}</p>' if post_id else ""}
-                {f'<p class="notice notice-warning">{error_message}</p>' if error_message else ""}
-                {'<p class="notice notice-warning">The outcome is not recorded yet. '
-                 'Check LinkedIn before submitting again.</p>' if unresolved else ""}
-            </article>
-        """
-    if not history_html:
-        history_html = '<p class="muted">Your published posts will appear here.</p>'
 
-    content = f"""
-        <h1>Your dashboard</h1>
-        <p>Logged in as <strong>{escape(user['email'])}</strong></p>
-        {messages_html}
-        <p>{plan_label}{usage["posts_remaining"]} posts remaining. {commercial_links}</p>
-        <p><a href="/account">Account, export, and deletion</a> · <a href="/onboarding">Publishing and connection help</a></p>
-        {'<p><a href="/integrations/mcp">Manage ChatGPT and MCP access</a></p>' if app.config.get("REMOTE_MCP") else ""}
-
-        <a class="button" href="/connect/linkedin">
-            Connect LinkedIn
-        </a>
-
-        <h2>Your connections</h2>
-        {connection_html}
-
-        {composer_html}
-
-        <section aria-labelledby="scheduled-heading">
-            <h2 id="scheduled-heading">Scheduled posts</h2>
-            {f'<a class="button" href="{url_for("new_schedule")}">Schedule a post</a>' if connections else ""}
-            {upcoming_schedule_html(user["id"])}
-        </section>
-
-        <section aria-labelledby="history-heading">
-            <h2 id="history-heading">Publishing history</h2>
-            {history_html}
-        </section>
-
-        <form method="POST" action="/logout">
-            { csrf_field() }
-            <button class="secondary" type="submit">Log out</button>
-        </form>
-    """
-
-    return page("Dashboard", content)
+def expired_connection(account):
+    if account["expires_in"] is None:
+        return False
+    connected = datetime.fromisoformat(str(account["connected_at"]))
+    if connected.tzinfo is None:
+        connected = connected.replace(tzinfo=UTC)
+    return connected.timestamp() + account["expires_in"] <= time()
 
 
 def save_publish_outcome(post_id, user_id, status, message, linkedin_post_id=None):
@@ -776,73 +510,19 @@ def schedule_is_editable(post):
     return post["status"] in ("scheduled", "claimed") and post["attempt_count"] == 0
 
 
-def upcoming_schedule_html(user_id):
-    cards = []
-    for post in get_upcoming_posts(user_id):
-        status = {
-            "scheduled": "Retry scheduled" if post["attempt_count"] else "Scheduled",
-            "claimed": "Preparing to publish",
-            "publishing": "Publishing outcome pending",
-        }[post["status"]]
-        account = post["account_name"] or "LinkedIn member"
-        if post["connection_id"] is None:
-            account = "LinkedIn account disconnected"
-        controls = ""
-        if schedule_is_editable(post):
-            controls = f"""
-                <a class="button secondary" href="{url_for("edit_schedule", post_id=post["id"])}">Edit</a>
-                <form class="inline" method="POST" action="{url_for("cancel_schedule", post_id=post["id"])}">
-                    {csrf_field()}
-                    <button type="submit" class="danger">Cancel schedule</button>
-                </form>
-            """
-        cards.append(f"""
-            <article class="history-item">
-                <p class="status">{status}</p>
-                <p class="post-text">{escape(post["post_text"])}</p>
-                {schedule_timing(post)}
-                <p class="muted">{escape(account)} · Post #{post["id"]}</p>
-                {controls}
-            </article>
-        """)
-    return "".join(cards) or '<p class="muted">No upcoming posts.</p>'
-
-
 def schedule_form(connections, values, *, editing=False, error=""):
     title = "Edit scheduled post" if editing else "Schedule a LinkedIn post"
+    content = render_template(
+        "schedule.html", title=title, accounts=connections, values=values, editing=editing,
+        error=error, submission=values.get("submission_id") or str(uuid4()),
+        limit=MAX_POST_LENGTH, timing=timing_fields(values, editing),
+    )
+    return page(title, content, layout="desk")
+
+
+def timing_fields(values, editing=False):
     confirm = "Confirm these schedule changes" if editing else "Confirm this scheduled publication"
-    button = "Save schedule" if editing else "Schedule post"
-    selected_id = values.get("connection_id", "")
-    options = "".join(
-        f'<option value="{account["id"]}" {"selected" if str(account["id"]) == selected_id else ""}>'
-        f'{escape(account["name"] or "LinkedIn member")}'
-        f'{escape(" · " + account["linkedin_email"]) if account["linkedin_email"] else ""}</option>'
-        for account in connections
-    )
-    if not options:
-        return page(title, f"""
-            <h1>{title}</h1>
-            <p>Connect a LinkedIn account before choosing a schedule.</p>
-            <a class="button secondary" href="{url_for("dashboard")}">Back to dashboard</a>
-        """)
-    submission = "" if editing else (
-        f'<input type="hidden" name="submission_id" value="{escape(values.get("submission_id") or str(uuid4()))}">'
-    )
-    notice = f'<p class="notice notice-error" role="alert">{escape(error)}</p>' if error else ""
-    return page(title, f"""
-        <h1>{title}</h1>
-        {notice}
-        <form method="POST">
-            {csrf_field()}
-            {submission}
-            <label for="schedule-account">Publish from</label>
-            <select id="schedule-account" name="connection_id" required>
-                <option value="">Select a LinkedIn account</option>
-                {options}
-            </select>
-            <label for="schedule-text">Post text</label>
-            <textarea id="schedule-text" name="text" required>{escape(values.get("text", ""))}</textarea>
-            <p class="muted">Up to {MAX_POST_LENGTH} characters</p>
+    return Markup(f"""
             <label for="schedule-time">Local publishing time</label>
             <input type="datetime-local" id="schedule-time" name="local_time"
                    value="{escape(values.get("local_time", ""))}" required>
@@ -869,9 +549,6 @@ def schedule_form(connections, values, *, editing=False, error=""):
                 <input type="checkbox" name="confirm_schedule" value="yes" required>
                 {confirm}
             </label>
-            <button type="submit">{button}</button>
-            <a class="button secondary" href="{url_for("dashboard")}">Back to dashboard</a>
-        </form>
     """)
 
 
@@ -1004,7 +681,7 @@ def linkedin_callback():
     if error:
         session.pop("oauth_state", None)
         session.pop("oauth_user_id", None)
-        return "LinkedIn authorization was cancelled or failed.", 400
+        return page("LinkedIn connection", '<h1>LinkedIn authorization was cancelled or failed.</h1><a href="/dashboard">Return to dashboard</a>'), 400
 
     code = request.args.get("code")
     returned_state = request.args.get("state")
@@ -1022,7 +699,7 @@ def linkedin_callback():
     ):
         session.pop("oauth_state", None)
         session.pop("oauth_user_id", None)
-        return "Invalid OAuth session. Please try again.", 400
+        return page("LinkedIn connection", '<h1>Invalid OAuth session. Please try again.</h1><a href="/connect/linkedin">Reconnect LinkedIn</a>'), 400
 
     session.pop("oauth_state", None)
     session.pop("oauth_user_id", None)

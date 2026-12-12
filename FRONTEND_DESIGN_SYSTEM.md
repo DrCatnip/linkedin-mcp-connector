@@ -1,0 +1,10 @@
+# Editorial precision
+Paper #f8f7f4, canvas #fff, soft #f1f0ec, rule #e5e3de, ink #191c20, supporting #555d68, cobalt #2457d6. Graphite surfaces use cool light accents. A folded sheet mark and blue print landscape frame the sample. Reserve Newsreader for public headlines, Manrope for controls and reading, IBM Plex Mono for small data. Local Latin WOFF2 with system fallback.
+
+Use a 4px base, 8–12px control gaps, 16–32px gutters, 8px controls, 12px panels, 1px dividers. Reserve elevation for the demo and dialog. Left-align actions and data. Use 18px Lucide strokes, explicit labels and 44px main targets. Compact navigation replaces the rail on tablets. Stack writing above preview on phones. Use visible focus and semantic fields. Follow system contrast preference for light and dark, allow a manual override. Reduce short interaction transitions under reduced motion.
+
+Use primary cobalt for progression, outlined secondary for navigation, red for destructive actions. Native select, checkbox, radio, summary disclosure, date and modal behavior. Use text with every status. Success stays in context, errors explain recovery, uncertainty directs the reader to LinkedIn. Show the next action on empty views. Use busy form feedback while navigating. No skeletons or transient-only warnings for server-rendered data.
+
+## Components
+
+Shell includes a skip link, compact rail, current-page links and mobile disclosure. At 980px or less, workspace navigation collapses. Marketing navigation collapses at 950px. At 760px and below use mutually exclusive Write and Preview controls with aria-pressed, and a single column week. The editor macro supports sample, immediate, scheduled and edit modes. Form controls use native labels and constraints. Confirmation uses a modal dialog with Escape and focus return. Native progress meters and the payment table use explicit labels. Activity rows use articles with disclosure summaries. Navigation and controls use 150?160ms motion or none under reduced motion. No command palette, custom date picker, ephemeral toast-only outcomes or placeholder analytics.

@@ -1,0 +1,40 @@
+{% macro studio(limit, accounts=(), example=false, values=none, editing=false, submission='', timing='') %}
+<div class="studio" data-limit="{{limit}}">
+{% if example %}<div class="row studio-title"><strong><i data-lucide="pen-line"></i> Post studio</strong><span class="sample">Interactive example</span></div>{% endif %}
+<div class="switch" hidden><button type="button" aria-pressed="true">Write</button><button type="button" aria-pressed="false">Preview</button></div>
+<div class="split">
+{% if example %}<div class="editor">{% else %}
+<form class="editor" id="publish-form" method="post" action="{{ request.path if values is not none else '/publish' }}">
+{{ csrf_field() }}
+{% if not editing %}<input type="hidden" name="submission_id" value="{{submission}}">{% endif %}
+<label for="connection-id">Publish from</label>
+<select id="connection-id" name="connection_id" required>
+{% if values is not none %}<option value="">Select a LinkedIn profile</option>{% endif %}
+{% for a in accounts %}<option value="{{a.id}}" {% if values and values.connection_id==a.id|string %}selected{% endif %}>{{a.name or 'LinkedIn member'}}{% if a.linkedin_email %} · {{a.linkedin_email}}{% endif %}</option>{% endfor %}
+</select>
+{% endif %}
+<label for="post-text">{{ 'Try editing this post' if example else 'Post text' }}</label>
+<textarea id="post-text" name="text" aria-describedby="character-count" data-preview="updatePreview" spellcheck="false" placeholder="What would you like to share?" {% if not example %}required{% endif %}>{% if example %}One small change made our meetings shorter.
+
+We started writing the decision we needed at the top of every agenda.
+
+What’s one habit your team kept?{% elif values %}{{values.text}}{% endif %}</textarea>
+<div class="row meta"><span>Plain text</span><span id="character-count" class="count"></span></div>
+{% if example %}<div class="sample-time"><i data-lucide="calendar-clock"></i> Planned for Tuesday at 9:00 AM IST</div></div>
+{% else %}
+{% if values is none %}
+<fieldset class="choice"><legend>Delivery</legend>
+<label><input type="radio" name="delivery" value="now" checked>Publish now</label>
+<label><input id="later" type="radio" name="delivery" value="later">Schedule</label></fieldset>
+<input type="hidden" name="confirm_publish" value="">
+{% endif %}
+<fieldset class="timing" {% if values is none %}hidden disabled{% endif %}><legend>Publishing time</legend>{{ timing }}</fieldset>
+<button type="submit">{{ 'Save schedule' if editing else 'Review schedule' if values is not none else 'Review post' }}</button>
+<noscript>Enable JavaScript to preview and confirm a post.</noscript>
+</form>{% endif %}
+<section class="preview"><h2><i data-lucide="eye"></i> LinkedIn preview</h2>
+<div class="feed"><div class="author-row"><span class="avatar" aria-hidden="true">{{ 'M' if example else 'L' }}</span><div><strong class="author">{{'Mira Shah' if example else 'LinkedIn member'}}</strong><small>Personal profile</small></div></div>
+<div class="post-preview" id="post-preview"></div></div>
+<p class="muted">{{ 'Sample only. Nothing you type here is saved or published.' if example else 'Preview only. Check the account and text before confirming. Published posts may be difficult to recall.' }}</p>
+</section></div></div>
+{% endmacro %}
