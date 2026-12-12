@@ -1,9 +1,11 @@
 """Summarize native image scans without suppressing matches."""
 
+import base64
 import csv
 import json
 import os
 import sys
+import zlib
 from collections import Counter
 from pathlib import Path
 
@@ -83,8 +85,12 @@ def review(directory, architecture):
             # One annotation per image keeps the CVE/package review available
             # through the public Checks view even without artifact access.
             packages = sorted({row[2:5] + row[6:9] for row in findings if row[1] == name})
-            payload = json.dumps({"image_id": image_id, "findings": packages}, separators=(",", ":"))
-            print(f"::notice title=Audited image {architecture} {name}::{payload.replace('%', '%25')}")
+            raw_findings = json.dumps(packages, separators=(",", ":")).encode("utf-8")
+            compressed = base64.b64encode(zlib.compress(raw_findings, level=9)).decode("ascii")
+            payload = json.dumps({"image_id": image_id, "zlib_base64_findings": compressed}, separators=(",", ":"))
+            if len(payload) > 4096:
+                payload = json.dumps({"image_id": image_id, "findings": "See retained audit artifact"})
+            print(f"::notice title=Audited image {architecture} {name}::{payload}")
 
     # GitHub limits annotations per step. Keep the full final package list in
     # the public job summary and all baseline/final details in the artifacts.

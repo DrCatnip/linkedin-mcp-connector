@@ -71,6 +71,17 @@ the overall scan results require further review before promotion.
   unavailable, the owner may review temporary acceptance for the exact
   native image with a 30-day expiry and recheck when Debian publishes a
   fix. That acceptance is pending. [Debian advisory](https://security-tracker.debian.org/tracker/CVE-2026-6653)
+- **CVE-2025-68121, CVE-2026-78663 and CVE-2026-56857, PostgreSQL Go
+  standard library.** The pinned AMD64 registry image catalogs Go 1.24.6
+  in `/usr/local/bin/gosu`. Gosu changes UNIX user and group and then
+  executes the service. Its normal entry point does not run an HTTP/2
+  server or TLS handshake, the affected paths for the first two advisories.
+  The third advisory applies to Windows junctions and is inapplicable to
+  these Linux images. The Go fixes require an upstream gosu build against a
+  patched Go toolchain or a separately reviewed replacement. No Go findings
+  were excluded from the counts. [Gosu 1.20 source](https://github.com/tianon/gosu/tree/1.20) ·
+  [TLS advisory](https://groups.google.com/g/golang-announce/c/K09ubi9FQFk) ·
+  [HTTP/2 fix](https://go.dev/cl/847187) · [Windows fix](https://go.dev/cl/847305)
 - **CVE-2026-4738, Alpine zlib.** The stock base ships zlib `1.3.2-r1`.
   The Caddy image installs the Alpine fix `1.4-r0` on both architectures.
   Alpine's signed repository also supplies the pinned BusyBox and OpenSSL
