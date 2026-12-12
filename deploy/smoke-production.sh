@@ -48,7 +48,6 @@ DATABASE_URL=postgresql://publisher_app:$pg_runtime@db/publisher?sslmode=verify-
 MIGRATION_DATABASE_URL=postgresql://publisher_owner:$pg_owner@db/publisher?sslmode=verify-full&sslrootcert=/run/publisher-ca/ca.crt
 FLASK_SECRET_KEY=$(openssl rand -hex 32)
 TOKEN_ENCRYPTION_KEY=$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')
-LINKEDIN_CONNECT_ENABLED=true
 LINKEDIN_CLIENT_ID=synthetic-stage6b-id
 LINKEDIN_CLIENT_SECRET=synthetic-stage6b-secret
 EOF
@@ -316,21 +315,36 @@ assert "form-action 'self';" in headers["Content-Security-Policy"]
 assert "www.linkedin.com" not in headers["Content-Security-Policy"]
 status, _, headers = browser("/login", {"csrf_token": csrf(body), "email": email, "password": password})
 assert status == 302 and headers["Location"] == consent
-linkedin_path = "/connect/linkedin"
-status, linkedin_body, linkedin_headers = browser(linkedin_path)
-assert status == 200
-assert ("form-action 'self' https://www.linkedin.com/oauth/v2/authorization;"
-        in linkedin_headers["Content-Security-Policy"])
-assert browser(linkedin_path, {"consent": "yes"})[0] == 400
-status, _, linkedin_redirect = browser(
-    linkedin_path, {"consent": "yes", "csrf_token": csrf(linkedin_body)}
-)
-assert status == 302
-target = urlsplit(linkedin_redirect["Location"])
-assert (target.scheme, target.hostname, target.path) == (
-    "https", "www.linkedin.com", "/oauth/v2/authorization"
-)
-assert parse_qs(target.query)["redirect_uri"] == [issuer + "/redirect"]
+# Keep the networked stack's provider gate closed. Exercise the explicit
+# opt-in in a separate production app instance without following provider redirects.
+from unittest.mock import patch
+from wsgi import create_app
+
+with patch.dict(os.environ, {"LINKEDIN_CONNECT_ENABLED": "true"}):
+    linkedin_client = create_app().test_client()
+    linkedin_login = linkedin_client.get("/login", base_url=issuer)
+    assert linkedin_login.status_code == 200
+    linkedin_sign_in = linkedin_client.post("/login", base_url=issuer, headers={"Referer": issuer + "/login"},
+        data={"email": email, "password": password, "csrf_token": csrf(linkedin_login.data)})
+    assert linkedin_sign_in.status_code == 302
+
+    linkedin_path = "/connect/linkedin"
+    linkedin_consent = linkedin_client.get(linkedin_path, base_url=issuer)
+    assert linkedin_consent.status_code == 200
+    assert ("form-action 'self' https://www.linkedin.com/oauth/v2/authorization;"
+            in linkedin_consent.headers["Content-Security-Policy"])
+    consent_headers = {"Referer": issuer + linkedin_path}
+    assert linkedin_client.post(linkedin_path, base_url=issuer, headers=consent_headers,
+        data={"consent": "yes"}).status_code == 400
+    linkedin_redirect = linkedin_client.post(linkedin_path, base_url=issuer, headers=consent_headers,
+        data={"consent": "yes", "csrf_token": csrf(linkedin_consent.data)})
+    assert linkedin_redirect.status_code == 302
+    target = urlsplit(linkedin_redirect.headers["Location"])
+    assert (target.scheme, target.hostname, target.path) == (
+        "https", "www.linkedin.com", "/oauth/v2/authorization"
+    )
+    assert parse_qs(target.query)["redirect_uri"] == [issuer + "/redirect"]
+
 status, body, _ = browser(consent)
 assert status == 200
 assert browser(consent, {"approve": "yes"})[0] == 400
