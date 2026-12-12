@@ -38,19 +38,16 @@ export GRYPE_DB_AUTO_UPDATE=false
 "$scratch/grype" db status -o json > "$output/grype-database.json"
 date -u +%FT%TZ > "$output/scanned-at-utc.txt"
 
-# The historical workflow retained counts in annotations, but no raw reports.
-# Reconstruct its recipe using the pinned current resolution of the old tags.
-baseline=d125e5516849d6171c73eea19ec1ec4da2633c48
-baseline_python=python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
-baseline_db=postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
-baseline_caddy=caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+# Rebuild the Stage 9.5 application recipe with its existing immutable base
+# and wheel hashes. The Caddy image is the same before and after this batch.
+baseline=9afe7318a4eb38a09315c8845e4a396d152b44d5
+baseline_db=postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+caddy_image=${PUBLISHER_SMOKE_CADDY_IMAGE:?Set the tested Caddy tag}
 mkdir "$scratch/baseline"
 git -C "$root" archive "$baseline" | tar -x -C "$scratch/baseline"
-sed -i "1s|^FROM .*|FROM $baseline_python|" "$scratch/baseline/Dockerfile"
-printf '%s\n' "$baseline" "$baseline_python" "$baseline_db" "$baseline_caddy" > "$output/baseline-sources.txt"
-docker build --pull -t linkedin-publisher:reconstructed-stage9 "$scratch/baseline"
+printf '%s\n' "$baseline" "$baseline_db" "$caddy_image" > "$output/baseline-sources.txt"
+docker build --pull -t linkedin-publisher:clearance-baseline "$scratch/baseline"
 docker pull "$baseline_db"
-docker pull "$baseline_caddy"
 
 audit_image() {
     local label=$1 image=$2 image_arch image_id
@@ -59,18 +56,24 @@ audit_image() {
     test "$image_arch" = "$architecture"
     printf '%s\t%s\t%s\t%s\n' "$label" "$image" "$image_arch" "$image_id" >> "$output/images.tsv"
     docker save "$image" -o "$scratch/image.tar"
-    "$scratch/syft" scan "docker-archive:$scratch/image.tar" \
+    SYFT_GOLANG_CAPTURE_SYMBOLS=all "$scratch/syft" scan "docker-archive:$scratch/image.tar" \
         -o "syft-json=$scratch/catalog.json" -o "cyclonedx-json=$output/$label.cdx.json"
-    "$scratch/grype" "sbom:$scratch/catalog.json" --by-cve -o json > "$output/$label.grype.json"
+    jq '[.artifacts[] | select(.type == "go-module") |
+        {name,version,locations,imports: ((.metadata.symbols // {}) | keys)}]' \
+        "$scratch/catalog.json" > "$output/$label.go-imports.json"
+    # Retain all version matches and report symbol-based applicability
+    # separately. The raw counts stay comparable to the Stage 9.5 scans.
+    jq 'del(.artifacts[].metadata.symbols)' "$scratch/catalog.json" > "$scratch/version-catalog.json"
+    "$scratch/grype" "sbom:$scratch/version-catalog.json" --by-cve -o json > "$output/$label.grype.json"
     jq -e '.matches | type == "array"' "$output/$label.grype.json" >/dev/null
-    rm -f -- "$scratch/image.tar" "$scratch/catalog.json"
+    rm -f -- "$scratch/image.tar" "$scratch/catalog.json" "$scratch/version-catalog.json"
 }
 
 printf 'scan\treference\tarchitecture\tdocker_image_id\n' > "$output/images.tsv"
-audit_image baseline-application linkedin-publisher:reconstructed-stage9
+audit_image baseline-application linkedin-publisher:clearance-baseline
 audit_image baseline-postgresql "$baseline_db"
-audit_image baseline-caddy "$baseline_caddy"
+audit_image baseline-caddy "$caddy_image"
 audit_image final-application "${PUBLISHER_SMOKE_IMAGE:?Set the tested application tag}"
-audit_image final-postgresql "$(sed -n 's/^x-postgres-image: &postgres-image //p' "$root/compose.production.yaml")"
-audit_image final-caddy "${PUBLISHER_SMOKE_CADDY_IMAGE:?Set the tested Caddy tag}"
+audit_image final-postgresql "${PUBLISHER_SMOKE_POSTGRES_IMAGE:?Set the tested PostgreSQL tag}"
+audit_image final-caddy "$caddy_image"
 python3 "$root/deploy/summarize-image-audit.py" "$output" "$architecture"

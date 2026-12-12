@@ -41,6 +41,7 @@ REMOTE_MCP_CLIENT_ID=synthetic-mcp
 REMOTE_MCP_REDIRECT_URI=https://client.example.test/callback
 PUBLISHER_IMAGE=${PUBLISHER_SMOKE_IMAGE:-linkedin-publisher:$PUBLISHER_PROJECT}
 PUBLISHER_CADDY_IMAGE=${PUBLISHER_SMOKE_CADDY_IMAGE:-linkedin-publisher-caddy:$PUBLISHER_PROJECT}
+PUBLISHER_POSTGRES_IMAGE=${PUBLISHER_SMOKE_POSTGRES_IMAGE:-linkedin-publisher-postgres:$PUBLISHER_PROJECT}
 PG_TLS_DIR=$scratch/db-tls
 PG_ADMIN_PASSWORD_FILE=$scratch/pg-init
 DATABASE_URL=postgresql://publisher_app:$pg_runtime@db/publisher?sslmode=verify-full&sslrootcert=/run/publisher-ca/ca.crt
@@ -75,9 +76,24 @@ phase="validating the isolated Compose model"
 ' >/dev/null
 stack_configured=true
 
-phase="building the application and proxy images"
-"${compose[@]}" build web caddy
-"${compose[@]}" pull db
+phase="building and checking the production images"
+"${compose[@]}" build web db caddy
+for service in web db; do
+    image=$("${compose[@]}" config --format json | jq -er --arg service "$service" '.services[$service].image')
+    docker run --rm --network none --entrypoint /bin/sh "$image" -ec '
+        for package in libssl3t64 openssl openssl-provider-legacy; do
+            test "$(dpkg-query --showformat="\${Version}" --show "$package")" = "3.5.10-1~deb13u1"
+        done
+        for package in libc6 libc-bin; do
+            test "$(dpkg-query --showformat="\${Version}" --show "$package")" = "2.41-12+deb13u6"
+        done
+        if command -v postgres >/dev/null; then
+            for package in libc-l10n locales; do
+                test "$(dpkg-query --showformat="\${Version}" --show "$package")" = "2.41-12+deb13u6"
+            done
+        fi
+    '
+done
 phase="verifying the production image clearance check"
 image_id() {
     local image
@@ -232,6 +248,7 @@ with get_connection() as db:
     assert not db.execute(
         "SELECT has_table_privilege(current_user, 'alembic_version', 'UPDATE') AS writable"
     ).fetchone()["writable"]
+    assert db.execute("SELECT XMLPARSE(DOCUMENT '<probe/>') IS DOCUMENT AS valid").fetchone()["valid"]
 for overrides in (
     {"sslmode": "disable"},
     {"host": "wrong.example.test", "hostaddr": socket.gethostbyname("db")},

@@ -18,7 +18,7 @@ from the synthetic Stage 9 tests.
 | Severity | Verification | Release gate |
 |---|---|---|
 | High | Oracle Mumbai capacity, approved provisioning, TLS certificates, trusted proxy/header behavior, and warmed VM CPU, memory and disk measurements | Private beta |
-| Critical / High | Review both native [Stage 9.5 image scans](STAGE9_5_PROGRESS.md), close applicable findings or obtain explicit time-limited owner acceptance, and verify clearance for the exact selected image IDs | Production deployment |
+| Critical / High | Review both native image scans and the [owner decision sheet](DEPLOYMENT_OWNER_DECISIONS.md), close applicable findings or obtain explicit time-limited owner acceptance, and verify clearance for the exact selected image IDs | Production deployment |
 | High | Real LinkedIn callback, actual permission grant, API version and quotas; controlled member publishing after authorization | Private beta with LinkedIn |
 | High | Live ChatGPT private connection, pinned client identity and callback, refresh timing, revocation, workspace policy, and fallback re-consent | Private beta with ChatGPT |
 | High | Restore drill, reviewed backup retention, removal of deleted accounts before enabling traffic from an old restore, monitoring and incident contacts | Private beta |

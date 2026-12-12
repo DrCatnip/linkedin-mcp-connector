@@ -3,6 +3,8 @@ FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 \
+        libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \
+        openssl-provider-legacy=3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS dependencies

@@ -10,11 +10,37 @@ from collections import Counter
 from pathlib import Path
 
 
+GOSU_CRITICAL = {
+    "CVE-2025-68121": "crypto/tls",
+    "CVE-2026-78663": "net/http",
+}
+
+
+def disposition(image, artifact, identifier, imports, fix_state):
+    component = artifact["name"]
+    if image == "postgresql" and component == "libxml2" and identifier == "CVE-2026-6653":
+        if fix_state == "fixed":
+            return "Applicable with a supported fix"
+        return "Applicable without a supported fix"
+    if image == "postgresql" and component == "stdlib" and any(
+        location.get("path") == "/usr/local/bin/gosu" for location in artifact.get("locations", [])
+    ):
+        package = GOSU_CRITICAL.get(identifier)
+        if identifier == "CVE-2026-56857" or (package and imports and package not in imports):
+            return "Verified non-applicable"
+    return "Insufficient evidence"
+
+
 def exposure(image, package_type, component, identifier):
     if identifier == "CVE-2025-7458" and component.startswith("libsqlite3"):
         return "Impact requires arbitrary SQLite SQL. Production uses PostgreSQL. Assess SQLite use separately."
     if identifier == "CVE-2026-6653" and image == "postgresql" and component == "libxml2":
         return "PostgreSQL XML parsing needs XML input. No application XML path identified. DB clients remain in scope."
+    if image == "postgresql" and component == "stdlib":
+        if identifier in GOSU_CRITICAL:
+            return f"Review {GOSU_CRITICAL[identifier]} against the native gosu import evidence."
+        if identifier == "CVE-2026-56857":
+            return "The advisory concerns Windows junctions. This is a Linux image."
     if identifier == "CVE-2026-4738" and component == "zlib":
         return "Alpine tracks the affected compression code. Verify Caddy and native consumer exposure."
     if component == "pip" and package_type == "python":
@@ -32,6 +58,10 @@ def review(directory, architecture):
     for report in sorted(directory.glob("*.grype.json")):
         name, _ = report.name.split(".", 1)
         _, image = name.split("-", 1)
+        catalog = json.loads((directory / f"{name}.go-imports.json").read_text(encoding="utf-8"))
+        gosu_imports = {package for entry in catalog if entry["name"] == "stdlib" and any(
+            location.get("path") == "/usr/local/bin/gosu" for location in entry["locations"]
+        ) for package in entry["imports"]}
         matches = json.loads(report.read_text(encoding="utf-8"))["matches"]
         counts = Counter(match["vulnerability"]["severity"] for match in matches)
         unique = {"Critical": set(), "High": set()}
@@ -51,7 +81,7 @@ def review(directory, architecture):
                     ", ".join(dict.fromkeys(filter(None, advisories))), "Cataloged in runtime",
                     exposure(image, artifact["type"], artifact["name"], identifier),
                     "Verify vendor fix and rebuild" if state == "fixed" else "Check advisory and compensating controls",
-                    "Review required before production",
+                    disposition(image, artifact, identifier, gosu_imports, state),
                 ))
         summary[name] = {"matches": counts, "unique_ids_by_severity": {
             severity: sorted(identifiers) for severity, identifiers in unique.items()
@@ -65,6 +95,21 @@ def review(directory, architecture):
                        "Fix state", "Fixed versions", "Advisories", "Presence", "Exposure to verify",
                        "Remediation", "Disposition"))
         rows.writerows(sorted(set(findings)))
+
+    final_matches = {(row[1].removeprefix("final-"), row[3], row[4]) for row in findings
+                     if row[1].startswith("final-")}
+    patched_packages = {"libssl3t64", "openssl", "openssl-provider-legacy",
+                        "libc6", "libc-bin", "libc-l10n", "locales"}
+    with (directory / "removed-critical-high-matches.tsv").open("w", encoding="utf-8", newline="") as output:
+        rows = csv.writer(output, delimiter="\t")
+        rows.writerow(("Architecture", "Baseline image", "Severity", "ID", "Package",
+                       "Baseline version", "Reported fix", "Disposition"))
+        for row in sorted(set(findings)):
+            if row[1].startswith("baseline-") and (row[1].removeprefix("baseline-"), row[3], row[4]) not in final_matches:
+                patched = row[4] in patched_packages and any(
+                    version in row[8] for version in ("3.5.10-1~deb13u1", "2.41-12+deb13u6")
+                )
+                rows.writerow((*row[:5], row[6], row[8], "Remediated" if patched else "Insufficient evidence"))
 
     with (directory / "summary.json").open("w", encoding="utf-8") as output:
         json.dump(summary, output, indent=2, sort_keys=True)

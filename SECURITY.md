@@ -72,6 +72,11 @@ without broad exclusions. A passing smoke and scan job establishes that
 the workflow ran successfully. Deployment requires the additional
 security review below.
 
+The [owner decision sheet](DEPLOYMENT_OWNER_DECISIONS.md) records the current
+dispositions and conditions for clearance. Native CI records before and
+after matches against one Grype database per job. It retains Go import
+evidence alongside the unfiltered version-based matches for review.
+
 1. Use the actual target architecture and record the release Git commit,
    the final application, PostgreSQL and Caddy image IDs, scanner version,
    and scanner database date. Check the current vendor advisories and

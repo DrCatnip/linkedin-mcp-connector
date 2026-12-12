@@ -255,7 +255,7 @@ Do not casually change the base PostgreSQL major version.
 sudo bash deploy/ops.sh "$envfile" stop
 git fetch origin
 git switch --detach NEXT_REVIEWED_COMMIT
-# Set PUBLISHER_IMAGE and PUBLISHER_CADDY_IMAGE to new release tags.
+# Set PUBLISHER_IMAGE, PUBLISHER_CADDY_IMAGE and PUBLISHER_POSTGRES_IMAGE to new release tags.
 sudo bash deploy/ops.sh "$envfile" build
 # Refresh the owner-approved clearance file for the exact images.
 sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" db

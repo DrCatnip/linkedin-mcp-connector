@@ -180,11 +180,13 @@ jobs:
         env:
           PUBLISHER_SMOKE_IMAGE: linkedin-publisher:ci-stage95
           PUBLISHER_SMOKE_CADDY_IMAGE: linkedin-publisher-caddy:ci-stage95
+          PUBLISHER_SMOKE_POSTGRES_IMAGE: linkedin-publisher-postgres:ci-clearance
         run: bash deploy/smoke-production.sh
       - name: Audit native production images and Linux dependencies
         env:
           PUBLISHER_SMOKE_IMAGE: linkedin-publisher:ci-stage95
           PUBLISHER_SMOKE_CADDY_IMAGE: linkedin-publisher-caddy:ci-stage95
+          PUBLISHER_SMOKE_POSTGRES_IMAGE: linkedin-publisher-postgres:ci-clearance
         run: bash deploy/audit-production-images.sh "$RUNNER_TEMP/image-audit"
       - name: Retain image audit evidence
         if: ${{ !cancelled() }}

@@ -208,9 +208,10 @@ transfer is included in this stage.
 
 The [Stage 9.5 tracker](STAGE9_5_PROGRESS.md) records the supported AMD64
 and ARM64 upstream image index digests. CI builds the application from
-hash-pinned Linux wheels, builds Caddy with targeted Alpine updates and
-pulls the pinned PostgreSQL 17 image. The worker and migrate services use
-the application image. Restore uses the same PostgreSQL reference.
+hash-pinned Linux wheels, builds Caddy with targeted Alpine updates, and
+builds PostgreSQL 17 with targeted Debian security updates. The worker and
+migrate services use the application image. Restore uses the same local
+PostgreSQL image as the production database.
 
 For security updates, resolve official replacement digests for both
 architectures, update the affected pins, rebuild using new release tags

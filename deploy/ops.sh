@@ -60,8 +60,7 @@ case $action in
         "${compose[@]}" run --rm --no-deps --pull never caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
         ;;
     build)
-        "${compose[@]}" build --pull web caddy
-        "${compose[@]}" --profile tools pull db restore
+        "${compose[@]}" build --pull web db caddy
         ;;
     clearance-check)
         require_image_clearance
@@ -121,7 +120,7 @@ case $action in
         [[ $# == 2 && $1 == /* && $2 == /* && -f $1 && -f $2 ]] ||
             usage_error 'restore-test requires absolute paths to an encrypted dump and an age identity.'
         age --decrypt -i "$2" "$1" |
-            "${compose[@]}" run --rm --no-deps -T restore
+            "${compose[@]}" run --rm --no-deps --pull never -T restore
         ;;
     prune)
         [[ $# == 2 && $1 == /* && $2 =~ ^[1-9][0-9]{0,2}$ && -d $1 ]] ||
