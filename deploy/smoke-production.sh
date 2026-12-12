@@ -48,6 +48,7 @@ DATABASE_URL=postgresql://publisher_app:$pg_runtime@db/publisher?sslmode=verify-
 MIGRATION_DATABASE_URL=postgresql://publisher_owner:$pg_owner@db/publisher?sslmode=verify-full&sslrootcert=/run/publisher-ca/ca.crt
 FLASK_SECRET_KEY=$(openssl rand -hex 32)
 TOKEN_ENCRYPTION_KEY=$(python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())')
+LINKEDIN_CONNECT_ENABLED=true
 LINKEDIN_CLIENT_ID=synthetic-stage6b-id
 LINKEDIN_CLIENT_SECRET=synthetic-stage6b-secret
 EOF
@@ -94,6 +95,16 @@ for service in web db; do
         fi
     '
 done
+phase="checking the frontend runtime boundary"
+"${compose[@]}" run --rm --no-deps --entrypoint /bin/sh web -ec '
+    test -s /app/static/ui/app.js
+    test -s /app/static/ui/app.css
+    if command -v node >/dev/null || command -v npm >/dev/null; then
+        echo "Node or npm found in the Python runtime image" >&2
+        exit 1
+    fi
+    test ! -d /app/frontend/node_modules
+'
 phase="verifying the production image clearance check"
 image_id() {
     local image
@@ -299,10 +310,27 @@ assert browser(consent)[0] == 302
 for asset in ("/static/ui/app.css", "/static/ui/app.js"):
     status, data, _ = browser(asset)
     assert status == 200 and len(data) > 1000
-status, body, _ = browser("/login")
+status, body, headers = browser("/login")
 assert status == 200
+assert "form-action 'self';" in headers["Content-Security-Policy"]
+assert "www.linkedin.com" not in headers["Content-Security-Policy"]
 status, _, headers = browser("/login", {"csrf_token": csrf(body), "email": email, "password": password})
 assert status == 302 and headers["Location"] == consent
+linkedin_path = "/connect/linkedin"
+status, linkedin_body, linkedin_headers = browser(linkedin_path)
+assert status == 200
+assert ("form-action 'self' https://www.linkedin.com/oauth/v2/authorization;"
+        in linkedin_headers["Content-Security-Policy"])
+assert browser(linkedin_path, {"consent": "yes"})[0] == 400
+status, _, linkedin_redirect = browser(
+    linkedin_path, {"consent": "yes", "csrf_token": csrf(linkedin_body)}
+)
+assert status == 302
+target = urlsplit(linkedin_redirect["Location"])
+assert (target.scheme, target.hostname, target.path) == (
+    "https", "www.linkedin.com", "/oauth/v2/authorization"
+)
+assert parse_qs(target.query)["redirect_uri"] == [issuer + "/redirect"]
 status, body, _ = browser(consent)
 assert status == 200
 assert browser(consent, {"approve": "yes"})[0] == 400
