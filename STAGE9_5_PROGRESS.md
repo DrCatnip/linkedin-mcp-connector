@@ -36,6 +36,21 @@ of the old recipe. [Stage 9 run](https://github.com/DrCatnip/linkedin-mcp-connec
 | PostgreSQL | 6 | 121 |
 | Caddy | 1 | 24 |
 
+The [verified native CI run](https://github.com/DrCatnip/linkedin-mcp-connector/actions/runs/48946923718)
+used Grype 0.122.1, Syft 1.57.2 and the Grype database built 12 December
+2026 at 06:22:59 UTC. The counts below were identical on AMD64 and ARM64.
+
+| Image | Reconstructed Stage 9 Critical / High | Stage 9.5 Critical / High | Stage 9.5 unique Critical / High IDs |
+| --- | ---: | ---: | ---: |
+| Application | 3 / 66 | 0 / 85 | 0 / 26 |
+| PostgreSQL | 9 / 153 | 4 / 157 | 4 / 69 |
+| Caddy | 1 / 24 | 0 / 3 | 0 / 3 |
+
+The move to Trixie eliminated the known SQLite and glibc Critical matches
+in the application. The final PostgreSQL image has four distinct Critical
+findings. Application and PostgreSQL High match counts increased, so
+the overall scan results require further review before promotion.
+
 - **CVE-2025-7458, SQLite.** An integer overflow can cause denial of
   service or disclose process memory when an attacker can submit arbitrary
   SQLite SQL. Production uses PostgreSQL. The selected

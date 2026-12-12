@@ -80,7 +80,11 @@ def review(directory, architecture):
     for line in images[1:]:
         name, _, _, image_id = line.split("\t")
         if name.startswith("final-"):
-            print(f"::notice title=Audited image {architecture} {name}::{image_id}")
+            # One annotation per image keeps the CVE/package review available
+            # through the public Checks view even without artifact access.
+            packages = sorted({row[2:5] + row[6:9] for row in findings if row[1] == name})
+            payload = json.dumps({"image_id": image_id, "findings": packages}, separators=(",", ":"))
+            print(f"::notice title=Audited image {architecture} {name}::{payload.replace('%', '%25')}")
 
     # GitHub limits annotations per step. Keep the full final package list in
     # the public job summary and all baseline/final details in the artifacts.
