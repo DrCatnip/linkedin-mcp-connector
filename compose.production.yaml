@@ -6,6 +6,8 @@ x-logging: &logging
     max-size: "${PUBLISHER_LOG_MAX_SIZE:-10m}"
     max-file: "${PUBLISHER_LOG_MAX_FILES:-3}"
 
+x-postgres-image: &postgres-image postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+
 x-app: &app
   build: .
   image: ${PUBLISHER_IMAGE:?Choose an image tag for this release}
@@ -36,7 +38,7 @@ x-runtime: &runtime
 
 services:
   db:
-    image: postgres:17-bookworm
+    image: *postgres-image
     entrypoint: ["bash", "/opt/publisher/postgres-entrypoint.sh"]
     command:
       - postgres
@@ -152,7 +154,10 @@ services:
     networks: [database, outbound]
 
   caddy:
-    image: caddy:2.11-alpine
+    build:
+      context: .
+      dockerfile: deploy/Caddy.Dockerfile
+    image: ${PUBLISHER_CADDY_IMAGE:-linkedin-publisher-caddy:stage9-5}
     ports:
       - "80:80"
       - "443:443"
@@ -194,7 +199,7 @@ services:
     networks: [database]
 
   restore:
-    image: postgres:17-bookworm
+    image: *postgres-image
     profiles: [tools]
     network_mode: none
     user: postgres

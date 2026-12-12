@@ -64,29 +64,44 @@ protocol literals, and the fixed process entrypoint. These were reviewed
   the Gunicorn pin. Scan Linux transitive dependencies and production images
   in the approved checkpoint and deployment environments.
 
-The Stage 9 native scans identified inherited Debian advisories, including
-fixed versions for glibc, util-linux and PAM. The app image installs targeted
-Bookworm updates for the affected packages. The PostgreSQL and Caddy images
-are separately scanned. The image audit reports findings independently of
-the application's smoke-test result. Review the exact image identifiers and
-remaining High and Critical findings before deployment.
+## Production image clearance
 
-Grype classifies Debian Bookworm's SQLite CVE-2025-7458 as Critical. Debian
-marks the affected Bookworm package as a minor issue without a security
-advisory. Exploitation requires the ability to execute arbitrary SQL in
-SQLite. Production uses PostgreSQL, and app queries bind user values.
-The finding still requires a documented disposition before promoting the
-affected image. [Debian SQLite advisory](https://security-tracker.debian.org/tracker/CVE-2025-7458) ·
-[glibc](https://security-tracker.debian.org/tracker/CVE-2026-136270) ·
-[util-linux](https://security-tracker.debian.org/tracker/CVE-2026-53613) ·
-[PAM](https://security-tracker.debian.org/tracker/CVE-2025-6020) ·
-[Debian zlib](https://security-tracker.debian.org/tracker/CVE-2026-85091)
+The [Stage 9.5 tracker](STAGE9_5_PROGRESS.md) describes the reviewed
+production image bases and native audit evidence. CI records all findings
+without broad exclusions. A passing smoke and scan job establishes that
+the workflow ran successfully. Deployment requires the additional
+security review below.
 
-The stock PostgreSQL and Caddy images remain deployment gates. Review the
-fixed glibc, util-linux and PAM packages in PostgreSQL and the Alpine zlib
-update for Caddy before selecting production digests. Obtain patched upstream
-images or use an explicitly reviewed rebuild. Re-scan the exact architecture
-selected for the VM. [Alpine zlib advisory](https://security.alpinelinux.org/vuln/CVE-2026-4738)
+1. Use the actual target architecture and record the release Git commit,
+   the final application, PostgreSQL and Caddy image IDs, scanner version,
+   and scanner database date. Check the current vendor advisories and
+   refresh the scans before deployment.
+2. Review each unique Critical and High finding across affected packages.
+   Record its installed version, vendor fix or backport, affected path,
+   whether it is reachable, controls and residual risk. Remediate
+   reachable findings with a supported upgrade where available. Record
+   evidence for findings judged inapplicable, with an advisory and
+   package version for any backport.
+3. Require owner approval before deployment. Each proposed exception
+   names the CVE and image, confirms technical justification and
+   compensating controls, and expires on a specific review date. Review
+   the exact images again after any rebuild, digest change, new applicable
+   advisory or expiry. No standing exceptions are granted.
+4. Keep the approval record operator-controlled and outside the checkout.
+   Set `PUBLISHER_IMAGE_CLEARANCE_FILE` to its absolute path. The
+   production wrapper checks an approval reference, a future UTC expiry
+   and all three local image configuration IDs before database startup,
+   migration or application startup. It checks the running database image
+   before migrating. Docker administrators must use the wrapper and keep
+   the approval file, release assets and Docker access restricted.
+
+The clearance file is a JSON object with `approval_reference` (the actual
+owner decision and associated review reference), `expires_at_utc` (UTC
+`YYYY-MM-DDTHH:MM:SSZ`), and an `images` object with keys `application`,
+`postgresql` and `caddy`. Each value is the exact `sha256:...` image ID
+from the verified audit and `docker image inspect`. An unsigned local
+record relies on the operator and host access controls. Keep it outside
+Git and omit credentials.
 
 [OAuth Security BCP](https://www.rfc-editor.org/rfc/rfc9700) ·
 [MCP authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization) ·

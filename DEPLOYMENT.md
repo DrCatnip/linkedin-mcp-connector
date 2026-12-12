@@ -204,6 +204,30 @@ identity sequences beyond imported IDs, verify row counts and ownership, and
 reconcile unresolved publishing attempts before enabling workers. No automated
 transfer is included in this stage.
 
+## Production images and promotion
+
+The [Stage 9.5 tracker](STAGE9_5_PROGRESS.md) records the supported AMD64
+and ARM64 upstream image index digests. CI builds the application from
+hash-pinned Linux wheels, builds Caddy with targeted Alpine updates and
+pulls the pinned PostgreSQL 17 image. The worker and migrate services use
+the application image. Restore uses the same PostgreSQL reference.
+
+For security updates, resolve official replacement digests for both
+architectures, update the affected pins, rebuild using new release tags
+and repeat the isolated native smoke tests and scans. If a pinned Debian
+or Alpine package leaves the signed mirror, update and verify the pin
+before rebuilding. Keep copies of the reviewed image artifacts and image
+IDs for rollback, then use those image IDs in the deployment approval. A
+rebuild may require new approval. Use the [production image clearance](SECURITY.md#production-image-clearance)
+check before promoting a release.
+
+For rollback, stop the proxy and runtime services and return to the
+previous reviewed checkout and exact cleared images, with a database
+schema compatible with that release. Retain an encrypted pre-update
+backup and rehearse restores into an isolated database. If database
+formats or schemas are incompatible, keep traffic stopped and use an
+approved forward fix or recovery into a separate database.
+
 ## CI and deployment handoff
 
 The workflow runs the full SQLite suite, a separate PostgreSQL integration suite

@@ -163,11 +163,12 @@ jobs:
           - runner: ubuntu-24.04-arm
             machine: aarch64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Confirm native runner and install smoke-test encryption tool
         env:
           EXPECTED_MACHINE: ${{ matrix.machine }}
@@ -177,7 +178,19 @@ jobs:
           sudo apt-get install -y age
       - name: Test isolated production stack, remote MCP, HTTPS, and encrypted restore
         env:
-          PUBLISHER_SMOKE_IMAGE: linkedin-publisher:ci-stage9
+          PUBLISHER_SMOKE_IMAGE: linkedin-publisher:ci-stage95
+          PUBLISHER_SMOKE_CADDY_IMAGE: linkedin-publisher-caddy:ci-stage95
         run: bash deploy/smoke-production.sh
       - name: Audit native production images and Linux dependencies
-        run: bash deploy/audit-production-images.sh
+        env:
+          PUBLISHER_SMOKE_IMAGE: linkedin-publisher:ci-stage95
+          PUBLISHER_SMOKE_CADDY_IMAGE: linkedin-publisher-caddy:ci-stage95
+        run: bash deploy/audit-production-images.sh "$RUNNER_TEMP/image-audit"
+      - name: Retain image audit evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: production-image-audit-${{ matrix.machine }}
+          path: ${{ runner.temp }}/image-audit
+          if-no-files-found: error
+          retention-days: 30

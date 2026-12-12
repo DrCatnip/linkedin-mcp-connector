@@ -1,16 +1,28 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS base
 
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-WORKDIR /app
-COPY requirements.txt .
-# Apply the Bookworm updates identified in the native image audit.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
-        bsdutils libc6 libc-bin libpam0g libpam-runtime libpam-modules libpam-modules-bin zlib1g \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir -r requirements.txt \
+        libc6=2.41-12+deb13u6 libc-bin=2.41-12+deb13u6 \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM base AS dependencies
+COPY requirements.production.lock /tmp/requirements.production.lock
+RUN printf '%s\n' 'pip==26.3.1 --hash=sha256:5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb' >/tmp/pip.lock \
+    && python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /tmp/pip.lock \
+    && python -m venv --without-pip /opt/publisher-venv \
+    && python -m pip --python /opt/publisher-venv install --no-cache-dir --no-compile \
+        --require-hashes --only-binary=:all: -r /tmp/requirements.production.lock \
+    && python -m pip --python /opt/publisher-venv check
+
+FROM base AS runtime
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PATH=/opt/publisher-venv/bin:$PATH
+WORKDIR /app
+RUN /usr/local/bin/python -m pip uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.12/ensurepip \
     && groupadd --system publisher \
     && useradd --system --gid publisher --no-create-home publisher
+COPY --from=dependencies /opt/publisher-venv /opt/publisher-venv
 
 COPY alembic.ini config.py database.py db_models.py gunicorn.conf.py health_probe.py \
     linkedin_client.py migration_safety.py operational_health.py publish_worker.py \

@@ -4,7 +4,7 @@ umask 077
 
 if [[ $# -lt 2 || $1 != /* || ! -r $1 ]]; then
     printf '%s\n' 'Usage: bash deploy/ops.sh /absolute/production.env COMMAND [ARGS]' \
-        'Commands: validate build db bootstrap passwords migrate start stop verify backup restore-test prune' >&2
+        'Commands: validate build clearance-check db bootstrap passwords migrate start stop verify backup restore-test prune' >&2
     exit 2
 fi
 env_file=$1
@@ -19,16 +19,56 @@ usage_error() {
     exit 2
 }
 
+require_image_clearance() {
+    local evidence=${PUBLISHER_IMAGE_CLEARANCE_FILE:-} approved image id service
+    local error='Production image security clearance is required. See SECURITY.md.'
+    [[ $evidence == /* && -f $evidence && -r $evidence ]] || usage_error "$error"
+    command -v jq >/dev/null || usage_error 'Install jq to verify production image security clearance.'
+    approved=$(jq -ers --argjson now "$(date -u +%s)" '
+        select(length == 1) | .[0]
+        | select((.approval_reference | type == "string" and test("[^[:space:]]")) and
+                 (.expires_at_utc | fromdateiso8601 > $now))
+        | .images
+        | select(type == "object" and keys == ["application", "caddy", "postgresql"])
+        | select(all(.[]; type == "string" and test("^sha256:[0-9a-f]{64}$")))
+    ' "$evidence" 2>/dev/null) || usage_error "$error"
+    local services
+    services=$("${compose[@]}" --profile tools config --format json | jq -er '
+        .services | select(.web.image == .worker.image and .web.image == .migrate.image and .db.image == .restore.image)
+        | [.web.image, .db.image, .caddy.image] | .[]
+    ') || usage_error "$error"
+    local -a images
+    mapfile -t images <<< "$services"
+    local index=0
+    for service in application postgresql caddy; do
+        image=${images[index]}
+        id=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || usage_error "$error"
+        [[ $id == "$(jq -r --arg key "$service" '.[$key]' <<< "$approved")" ]] || usage_error "$error"
+        if [[ $action == migrate && $service == postgresql ]]; then
+            local running_db
+            running_db=$("${compose[@]}" ps --quiet db) || usage_error "$error"
+            [[ -n $running_db && $(docker inspect --format '{{.Image}}' "$running_db") == "$id" ]] ||
+                usage_error 'Start the cleared PostgreSQL image before migrating.'
+        fi
+        index=$((index + 1))
+    done
+}
+
 case $action in
     validate)
         "${compose[@]}" config --quiet
-        "${compose[@]}" run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+        "${compose[@]}" run --rm --no-deps --pull never caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
         ;;
     build)
-        "${compose[@]}" build --pull web
+        "${compose[@]}" build --pull web caddy
+        "${compose[@]}" --profile tools pull db restore
+        ;;
+    clearance-check)
+        require_image_clearance
         ;;
     db)
-        "${compose[@]}" up -d --wait db
+        require_image_clearance
+        "${compose[@]}" up -d --no-build --pull never --wait db
         ;;
     bootstrap)
         "${maintenance[@]}" psql -X -w -v ON_ERROR_STOP=1 -U postgres -d publisher -f /opt/publisher/bootstrap.sql
@@ -40,11 +80,13 @@ case $action in
         done
         ;;
     migrate)
-        "${compose[@]}" run --rm --no-deps migrate
+        require_image_clearance
+        "${compose[@]}" run --rm --no-deps --pull never migrate
         "${maintenance[@]}" psql -X -w -v ON_ERROR_STOP=1 -U postgres -d publisher -f /opt/publisher/grant-runtime.sql
         ;;
     start)
-        "${compose[@]}" up -d --no-build --wait db web worker caddy
+        require_image_clearance
+        "${compose[@]}" up -d --no-build --pull never --wait db web worker caddy
         ;;
     stop)
         "${compose[@]}" stop caddy worker web

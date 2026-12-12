@@ -40,6 +40,7 @@ REMOTE_MCP_ORIGIN=https://publisher.example.test
 REMOTE_MCP_CLIENT_ID=synthetic-mcp
 REMOTE_MCP_REDIRECT_URI=https://client.example.test/callback
 PUBLISHER_IMAGE=${PUBLISHER_SMOKE_IMAGE:-linkedin-publisher:$PUBLISHER_PROJECT}
+PUBLISHER_CADDY_IMAGE=${PUBLISHER_SMOKE_CADDY_IMAGE:-linkedin-publisher-caddy:$PUBLISHER_PROJECT}
 PG_TLS_DIR=$scratch/db-tls
 PG_ADMIN_PASSWORD_FILE=$scratch/pg-init
 DATABASE_URL=postgresql://publisher_app:$pg_runtime@db/publisher?sslmode=verify-full&sslrootcert=/run/publisher-ca/ca.crt
@@ -74,8 +75,37 @@ phase="validating the isolated Compose model"
 ' >/dev/null
 stack_configured=true
 
-phase="building the application image"
-"${compose[@]}" build web
+phase="building the application and proxy images"
+"${compose[@]}" build web caddy
+"${compose[@]}" pull db
+phase="verifying the production image clearance check"
+image_id() {
+    local image
+    image=$("${compose[@]}" config --format json | jq -er --arg service "$1" '.services[$service].image')
+    docker image inspect --format '{{.Id}}' "$image"
+}
+clearance="$scratch/synthetic-image-clearance.json"
+check_clearance() {
+    PUBLISHER_IMAGE_CLEARANCE_FILE=$1 bash "$root/deploy/ops.sh" "$env_file" clearance-check
+}
+if check_clearance "$clearance"; then
+    echo 'Missing clearance unexpectedly accepted' >&2
+    exit 1
+fi
+jq -n --arg app "$(image_id web)" --arg db "$(image_id db)" --arg caddy "$(image_id caddy)" \
+      --arg expires "$(date -u -d '+1 hour' +%FT%TZ)" '
+    {approval_reference:"synthetic CI fixture", expires_at_utc:$expires,
+     images:{application:$app, postgresql:$db, caddy:$caddy}}
+' > "$clearance"
+check_clearance "$clearance"
+jq '.expires_at_utc = "2000-01-01T00:00:00Z"' "$clearance" > "$scratch/expired.json"
+jq '.images.caddy = .images.application' "$clearance" > "$scratch/mismatched.json"
+for invalid in "$scratch/expired.json" "$scratch/mismatched.json"; do
+    if check_clearance "$invalid"; then
+        echo 'Invalid clearance unexpectedly accepted' >&2
+        exit 1
+    fi
+done
 phase="starting PostgreSQL"
 "${compose[@]}" up -d --wait --wait-timeout 60 db
 phase="bootstrapping PostgreSQL roles"
@@ -127,6 +157,7 @@ from http.cookies import SimpleCookie
 from json import dumps, loads
 from base64 import urlsafe_b64encode
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -153,6 +184,8 @@ def report_probe_failure(kind, _error, traceback):
 sys.excepthook = report_probe_failure
 hostname = "publisher.example.test"
 assert os.getuid() != 0
+assert importlib.util.find_spec("pip") is None
+assert importlib.util.find_spec("ensurepip") is None
 assert not Path("/app/deploy").exists()
 assert not list(Path("/app").glob(".env*"))
 

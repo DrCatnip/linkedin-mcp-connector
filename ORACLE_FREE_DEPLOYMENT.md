@@ -82,7 +82,7 @@ uname -m
 # After enabling the official Docker APT repository:
 sudo apt-get update
 sudo apt-get install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-sudo apt-get install git openssl age curl
+sudo apt-get install git openssl age curl jq
 sudo systemctl enable --now docker
 sudo docker compose version
 ```
@@ -203,6 +203,12 @@ securely off the VM because it decrypts LinkedIn tokens stored in PostgreSQL.
 
 ## 5. Deploy and verify
 
+Obtain production image security clearance on the selected Oracle VM
+architecture before deployment. See the [Stage 9.5 tracker](STAGE9_5_PROGRESS.md)
+and [security clearance procedure](SECURITY.md#production-image-clearance).
+Clearance, refreshed Always Free availability and approval to provision
+are separate decisions.
+
 The following examples use `sudo` for Docker. A trusted Docker
 administrator can omit it if their account already has access. The wrapper
 always requires an explicit environment file and uses the production Compose
@@ -210,13 +216,15 @@ file. Review the scripts before running them.
 
 ```sh
 envfile="$HOME/publisher-secrets/production.env"
-sudo bash deploy/ops.sh "$envfile" validate
+clearance="$HOME/publisher-secrets/image-clearance.json"
 sudo bash deploy/ops.sh "$envfile" build
-sudo bash deploy/ops.sh "$envfile" db
+sudo bash deploy/ops.sh "$envfile" validate
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" clearance-check
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" db
 sudo bash deploy/ops.sh "$envfile" bootstrap
 sudo bash deploy/ops.sh "$envfile" passwords
-sudo bash deploy/ops.sh "$envfile" migrate
-sudo bash deploy/ops.sh "$envfile" start
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" migrate
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" start
 sudo bash deploy/ops.sh "$envfile" verify YOUR_NAME.duckdns.org
 ```
 
@@ -237,18 +245,22 @@ The stock Caddy configuration here does not add login rate limiting.
 Before maintenance, make and test an encrypted backup. Record the current
 Git revision and image tag, and retain that image. Stop the edge proxy and
 app processes with the old checkout. Keep the database running. Fetch the
-approved revision, switch to it, and set a new image tag. Build the new
-app image, apply migrations explicitly, then start and verify the stack.
+approved revision, switch to it, and set new application and Caddy image
+tags. Build and review the exact new images, update the owner-approved
+clearance file, and bring the cleared database image up before migrating.
+Then start and verify the stack.
 Do not casually change the base PostgreSQL major version.
 
 ```sh
 sudo bash deploy/ops.sh "$envfile" stop
 git fetch origin
 git switch --detach NEXT_REVIEWED_COMMIT
-# Set PUBLISHER_IMAGE to a new tag in the private environment file.
+# Set PUBLISHER_IMAGE and PUBLISHER_CADDY_IMAGE to new release tags.
 sudo bash deploy/ops.sh "$envfile" build
-sudo bash deploy/ops.sh "$envfile" migrate
-sudo bash deploy/ops.sh "$envfile" start
+# Refresh the owner-approved clearance file for the exact images.
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" db
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" migrate
+sudo PUBLISHER_IMAGE_CLEARANCE_FILE="$clearance" bash deploy/ops.sh "$envfile" start
 sudo bash deploy/ops.sh "$envfile" verify YOUR_NAME.duckdns.org
 ```
 
